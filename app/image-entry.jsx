@@ -7,12 +7,12 @@ import { documentPayload, transactionPayload } from '@/lib/sync';
 import { receiptSuggestions } from '@/lib/receipt-text';
 import ApplePayEntry from './apple-pay-entry';
 
-export default function ImageEntry({ db, cards, onSignIn }) {
+export default function ImageEntry({ db, cards, accounts = [], onSignIn }) {
   const [mode, setMode] = useState('single');
-  return <><div className="entry-mode" role="group" aria-label="Image transaction type"><button type="button" className="secondary" aria-pressed={mode === 'single'} onClick={() => setMode('single')}>Single transaction</button><button type="button" className="secondary" aria-pressed={mode === 'history'} onClick={() => setMode('history')}>Apple Pay history</button></div>{mode === 'single' ? <SingleImageEntry db={db} cards={cards} onSignIn={onSignIn} /> : <ApplePayEntry db={db} cards={cards} onSignIn={onSignIn} />}</>;
+  return <><div className="entry-mode" role="group" aria-label="Image transaction type"><button type="button" className="secondary" aria-pressed={mode === 'single'} onClick={() => setMode('single')}>Single transaction</button><button type="button" className="secondary" aria-pressed={mode === 'history'} onClick={() => setMode('history')}>Apple Pay history</button></div>{mode === 'single' ? <SingleImageEntry db={db} cards={cards} accounts={accounts} onSignIn={onSignIn} /> : <ApplePayEntry db={db} cards={cards} accounts={accounts} onSignIn={onSignIn} />}</>;
 }
 
-function SingleImageEntry({ db, cards, onSignIn }) {
+function SingleImageEntry({ db, cards, accounts, onSignIn }) {
   const [drafts, setDrafts] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [selected, setSelected] = useState('');
@@ -68,8 +68,13 @@ function SingleImageEntry({ db, cards, onSignIn }) {
     try {
       const data = new FormData(form);
       const item = validateDocument(Object.fromEntries(data));
-      const cardId = String(data.get('card_id') || '');
-      if (cardId && (item.type !== 'expense' || !cards.some(card => card.id === cardId && !card.deletedAt))) throw new Error('Select a credit card only for an expense.');
+      const funding = String(data.get('funding') || '');
+      const [fundingKind, fundingId = ''] = funding.split(':');
+      const cardId = fundingKind === 'card' ? fundingId : '';
+      const account = fundingKind === 'account' ? accounts.find(accountItem => accountItem.id === fundingId && !accountItem.deletedAt) : null;
+      if (fundingKind === 'card' && item.type !== 'expense') throw new Error('Select a credit card only for an expense.');
+      if (fundingId && fundingKind === 'card' && !cards.some(card => card.id === fundingId && !card.deletedAt)) throw new Error('Select a valid credit card.');
+      if (fundingId && fundingKind === 'account' && !account) throw new Error('Select a valid account.');
       const records = item.type === 'expense' ? await db.transactions.toArray() : await db.documents.toArray();
       if (possibleDuplicate(item, records) && !window.confirm('A record with the same type, date and amount exists. Save this possible duplicate?')) return;
       await db.transaction('rw', db.imageDrafts, db.documents, db.transactions, db.syncQueue, async () => {
@@ -78,7 +83,7 @@ function SingleImageEntry({ db, cards, onSignIn }) {
         await db.documents.add(document);
         await db.syncQueue.add({ recordId: document.id, kind: 'document-create', record: documentPayload(document) });
         if (item.type === 'expense') {
-          const record = { id: draft.id, type: 'expense', amount: item.amount, date: item.date, category: 'Uncategorized', account: '', note: item.merchant, card_id: cardId };
+          const record = { id: draft.id, type: 'expense', amount: item.amount, date: item.date, category: 'Uncategorized', account: account?.name || '', account_id: account?.id || '', note: item.merchant, card_id: cardId };
           await db.transactions.add(record);
           await db.syncQueue.add({ recordId: record.id, kind: 'create', record: transactionPayload(record) });
         }
@@ -102,7 +107,7 @@ function SingleImageEntry({ db, cards, onSignIn }) {
       {draft && <div key={draft.id}>{imageUrl && <img className="receipt-preview" src={imageUrl} alt="Selected receipt or bill" />}<p>Review required: all fields are unverified. Bill and statement records are references only; they do not create a payable or reminder.</p>
         {!busy && <form key={`${draft.id}-${suggestions.merchant || ''}-${suggestions.amount || ''}`} onSubmit={save}>
           <label>Record type<select name="type" defaultValue="expense"><option value="expense">Expense</option><option value="bill">Bill</option><option value="statement">Credit Card Statement</option></select></label>
-          <label>Credit card for expense <span className="optional">(optional)</span><select name="card_id"><option value="">No credit card</option>{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={card.id}>{card.name}</option>)}</select></label>
+          <label>Paid with <span className="optional">(optional)</span><select name="funding" defaultValue=""><option value="">No account or card</option>{accounts.filter(account => !account.deletedAt).map(account => <option key={account.id} value={`account:${account.id}`}>{account.name}</option>)}{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={`card:${card.id}`}>{card.name} (credit card)</option>)}</select></label>
           <label>Merchant or provider — required<input name="merchant" maxLength="80" defaultValue={suggestions.merchant || ''} required /></label>
           <div className="row"><label>Transaction date — required<input type="date" name="date" defaultValue={suggestions.date || ''} required /></label><label>Due date — required for bills and statements<input type="date" name="dueDate" /></label></div>
           <div className="row"><label>Total — required<input name="amount" inputMode="decimal" defaultValue={suggestions.amount || ''} required placeholder="0.00" /></label><label>Currency — required<select name="currency" defaultValue=""><option value="" disabled>Choose currency</option><option value="PHP">PHP</option></select></label></div>

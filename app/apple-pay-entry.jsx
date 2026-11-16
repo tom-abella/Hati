@@ -13,12 +13,12 @@ const manilaNow = () => {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 };
 
-export default function ApplePayEntry({ db, cards, onSignIn }) {
+export default function ApplePayEntry({ db, cards, accounts = [], onSignIn }) {
   const [imageUrl, setImageUrl] = useState('');
   const [text, setText] = useState('');
   const [rows, setRows] = useState([]);
   const [entries, setEntries] = useState([]);
-  const [cardId, setCardId] = useState('');
+  const [funding, setFunding] = useState('');
   const [capturedAt, setCapturedAt] = useState('');
   const [dateOrder, setDateOrder] = useState('');
   const [takenInPhilippines, setTakenInPhilippines] = useState(false);
@@ -86,13 +86,17 @@ export default function ApplePayEntry({ db, cards, onSignIn }) {
     if (!selected.length) { setMessage('Select at least one transaction to import.'); return; }
     const signal = controller.current.signal;
     try {
-      if (cardId && !cards.some(card => card.id === cardId && !card.deletedAt)) throw new Error('Select an available credit card.');
+      const [fundingKind, fundingId = ''] = funding.split(':');
+      const cardId = fundingKind === 'card' ? fundingId : '';
+      const account = fundingKind === 'account' ? accounts.find(accountItem => accountItem.id === fundingId && !accountItem.deletedAt) : null;
+      if (fundingId && fundingKind === 'card' && !cards.some(card => card.id === fundingId && !card.deletedAt)) throw new Error('Select an available credit card.');
+      if (fundingId && fundingKind === 'account' && !account) throw new Error('Select an available account.');
       const records = selected.map((row, index) => {
         try {
           const item = validateDocument({ type: 'expense', merchant: row.merchant, date: row.date, dueDate: '', amount: row.amount, currency: row.currency });
           const category = row.category.trim();
           if (!category || category.length > 80) throw new Error('Enter a category of up to 80 characters.');
-          return { id: crypto.randomUUID(), type: 'expense', amount: item.amount, category, date: item.date, account: 'Apple Pay', note: item.merchant, card_id: cardId };
+          return { id: crypto.randomUUID(), type: 'expense', amount: item.amount, category, date: item.date, account: account?.name || '', account_id: account?.id || '', note: item.merchant, card_id: cardId };
         } catch (error) { throw new Error(`Selected entry ${index + 1}: ${error.issues?.[0]?.message || error.message}`); }
       });
       setBusy(true);
@@ -101,7 +105,7 @@ export default function ApplePayEntry({ db, cards, onSignIn }) {
       const duplicates = duplicateCount(records, existing);
       if (duplicates && !window.confirm(`${duplicates} selected transaction${duplicates === 1 ? ' has' : 's have'} the same date and amount as another entry. Import anyway?`)) return;
       await addTransactions(db, records);
-      if (!signal.aborted) { setImageUrl(''); setText(''); setRows([]); setCardId(''); setMessage(`Imported ${records.length} transaction${records.length === 1 ? '' : 's'} and queued for sync. The screenshot was not saved.`); }
+      if (!signal.aborted) { setImageUrl(''); setText(''); setRows([]); setFunding(''); setMessage(`Imported ${records.length} transaction${records.length === 1 ? '' : 's'} and queued for sync. The screenshot was not saved.`); }
     } catch (error) { if (!signal.aborted) setMessage(error.message || 'Could not import the transactions.'); }
     finally { if (!signal.aborted) setBusy(false); }
   }
@@ -112,7 +116,7 @@ export default function ApplePayEntry({ db, cards, onSignIn }) {
       {imageUrl && <>
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img className="receipt-preview" src={imageUrl} alt="Selected Apple Pay history screenshot" />{text && <details><summary>Show extracted text</summary><pre className="history-text">{text}</pre></details>}
-        {!busy && <form onSubmit={save}><label>Screenshot taken at (Asia/Manila)<input type="datetime-local" value={capturedAt} onChange={event => setCapturedAt(event.target.value)} /></label><p>Defaults to when you uploaded the screenshot. Change it if the screenshot was taken earlier; relative dates depend on it. A weekday matching the capture day is left blank for review.</p><label>For dates like 11/4/26<select value={dateOrder} onChange={event => setDateOrder(event.target.value)}><option value="">Choose date order if ambiguous</option><option value="MDY">Month/day/year</option><option value="DMY">Day/month/year</option></select></label><button type="button" className="secondary" onClick={updateDates}>Update suggested dates</button><p>This updates detected dates you haven’t edited. Check every date against the screenshot.</p><label className="history-select"><input type="checkbox" checked={takenInPhilippines} onChange={event => { const checked = event.target.checked; setTakenInPhilippines(checked); setRows(items => applyPhilippinesCurrency(items, checked)); }} /> Screenshot taken in the Philippines: suggest PHP when no currency is visible</label><p>Location doesn’t guarantee the transaction currency. Check each amount; detected foreign currencies are not automatically changed.</p><label>Credit card for selected expenses <span className="optional">(optional)</span><select value={cardId} onChange={event => setCardId(event.target.value)}><option value="">No credit card</option>{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={card.id}>{card.name}</option>)}</select></label>
+        {!busy && <form onSubmit={save}><label>Screenshot taken at (Asia/Manila)<input type="datetime-local" value={capturedAt} onChange={event => setCapturedAt(event.target.value)} /></label><p>Defaults to when you uploaded the screenshot. Change it if the screenshot was taken earlier; relative dates depend on it. A weekday matching the capture day is left blank for review.</p><label>For dates like 11/4/26<select value={dateOrder} onChange={event => setDateOrder(event.target.value)}><option value="">Choose date order if ambiguous</option><option value="MDY">Month/day/year</option><option value="DMY">Day/month/year</option></select></label><button type="button" className="secondary" onClick={updateDates}>Update suggested dates</button><p>This updates detected dates you haven’t edited. Check every date against the screenshot.</p><label className="history-select"><input type="checkbox" checked={takenInPhilippines} onChange={event => { const checked = event.target.checked; setTakenInPhilippines(checked); setRows(items => applyPhilippinesCurrency(items, checked)); }} /> Screenshot taken in the Philippines: suggest PHP when no currency is visible</label><p>Location doesn’t guarantee the transaction currency. Check each amount; detected foreign currencies are not automatically changed.</p><label>Paid with for selected expenses <span className="optional">(optional)</span><select value={funding} onChange={event => setFunding(event.target.value)}><option value="">No account or card</option>{accounts.filter(account => !account.deletedAt).map(account => <option key={account.id} value={`account:${account.id}`}>{account.name}</option>)}{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={`card:${card.id}`}>{card.name} (credit card)</option>)}</select></label>
           {rows.map((row, index) => <fieldset className="history-row" key={row.id}><legend>Entry {index + 1}</legend><label className="history-select"><input type="checkbox" checked={row.selected} onChange={event => change(row.id, 'selected', event.target.checked)} /> Import this entry</label>{row.source && <p>Detected: {row.source}</p>}{row.dateLabel && <p>Detected date: {row.dateLabel} — verify the suggested date.</p>}{row.currencyAssumed && <p>PHP suggested from the screenshot location; verify the currency.</p>}{row.foreignCurrency && <p className="error">A foreign currency was detected. Confirm the amount and currency before importing.</p>}{duplicate(row) && <p className="error">Possible duplicate: an existing expense has the same date and amount.</p>}
             <div className="row"><label>Merchant<input value={row.merchant} maxLength="80" onChange={event => change(row.id, 'merchant', event.target.value)} /></label><label>Amount<input value={row.amount} inputMode="decimal" onChange={event => change(row.id, 'amount', event.target.value)} placeholder="0.00" /></label></div>
             <div className="row"><label>Date<input type="date" value={row.date} onChange={event => change(row.id, 'date', event.target.value)} /></label><label>Currency<select value={row.currency} onChange={event => change(row.id, 'currency', event.target.value)}><option value="">Confirm currency</option><option value="PHP">PHP</option></select></label></div>

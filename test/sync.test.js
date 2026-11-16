@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Dexie from 'dexie';
 import { accountDb } from '../lib/db.js';
-import { addCard, addReminder, addSupplementaryTransaction, addTransaction, deleteTransaction, documentPayload, setReminderPaid, syncTransactions, updateCard, updateReminder } from '../lib/sync.js';
+import { accountBalance } from '../lib/accounts.js';
+import { addAccount, addCard, addPlan, addReminder, addSupplementaryTransaction, addTransaction, addTransfer, deleteTransaction, deleteTransfer, documentPayload, setReminderPaid, syncTransactions, updateAccount, updateCard, updatePlan, updateReminder } from '../lib/sync.js';
+import { cancelBillPush, scheduleBillPush } from '../lib/planning.js';
 
 const entry = { id: 'a', type: 'expense', amount: 123, category: 'Food', date: '2026-11-10', account: '', note: '' };
 
@@ -87,7 +89,7 @@ test('card sync uploads queued cards, downloads cards, and keeps conflicts queue
 test('card edits and removals sync without deleting linked transactions', async () => {
   const first = accountDb(crypto.randomUUID());
   const second = accountDb(crypto.randomUUID());
-  const remote = { cards: [], transactions: [], documents: [], payment_reminders: [] };
+  const remote = { cards: [], transactions: [], documents: [], payment_reminders: [], accounts: [], transfers: [], recurring_plans: [] };
   const client = {
     auth: { getSession: async () => ({ data: { session: { user: { id: 'user' } } } }) },
     from(table) {
@@ -209,7 +211,7 @@ test('reminders and document details sync across devices and retain conflicting 
   const first = accountDb(crypto.randomUUID());
   const second = accountDb(crypto.randomUUID());
   const third = accountDb(crypto.randomUUID());
-  const remote = { documents: [], payment_reminders: [], cards: [], transactions: [] };
+  const remote = { documents: [], payment_reminders: [], cards: [], transactions: [], accounts: [], transfers: [], recurring_plans: [] };
   const client = {
     auth: { getSession: async () => ({ data: { session: { user: { id: 'user' } } } }) },
     from(table) {
@@ -263,4 +265,170 @@ test('reminders and document details sync across devices and retain conflicting 
     assert.equal((await third.reminders.get('reminder')).deleted, true);
     await assert.rejects(updateReminder(first, 'reminder', { title: 'Again' }), /no longer exists/);
   } finally { await first.delete(); await second.delete(); await third.delete(); }
+});
+
+test('upgrading imports legacy payment account names and queues links', async () => {
+  const id = crypto.randomUUID();
+  const old = new Dexie(`hati-account-${id}`);
+  old.version(9).stores({ transactions: 'id,date,type,category', reminders: 'id,dueDate,paid', imageDrafts: 'id,createdAt', documents: 'id,type,date,dueDate', syncQueue: '++seq,recordId', syncMeta: 'key', cards: 'id', sharedCache: 'key' });
+  await old.transactions.bulkAdd([
+    { ...entry, id: 'food', account: 'Maya' },
+    { ...entry, id: 'fare', account: 'maya' },
+    { ...entry, id: 'bill', account: 'Maribank Bank' },
+    { ...entry, id: 'cashless', account: '' },
+  ]);
+  old.close();
+  const db = accountDb(id);
+  try {
+    const accounts = await db.accounts.toArray();
+    assert.equal(accounts.length, 2);
+    const maya = accounts.find(account => account.name === 'Maya');
+    assert.equal(maya.type, 'ewallet');
+    assert.equal(maya.imported, true);
+    assert.equal(accounts.find(account => account.name === 'Maribank Bank').type, 'bank');
+    assert.equal((await db.transactions.get('food')).account_id, maya.id);
+    assert.equal((await db.transactions.get('fare')).account_id, maya.id);
+    assert.equal((await db.transactions.get('cashless')).account_id, undefined);
+    const operations = await db.syncQueue.toArray();
+    assert.equal(operations.filter(op => op.kind === 'account-create').length, 2);
+    assert.equal(operations.filter(op => op.kind === 'transaction-update').length, 3);
+  } finally { await db.delete(); }
+});
+
+test('accounts and transfers sync across devices and keep conflicts queued', async () => {
+  const remote = { accounts: [], transfers: [], transactions: [], cards: [], documents: [], payment_reminders: [] };
+  const client = memoryClient(remote);
+  const first = accountDb(crypto.randomUUID());
+  const second = accountDb(crypto.randomUUID());
+  const signal = new AbortController().signal;
+  try {
+    await addAccount(first, { id: 'maya', name: 'Maya', type: 'ewallet', openingBalance: 50000, target: null });
+    await addAccount(first, { id: 'savings', name: 'Maribank Savings', type: 'savings', openingBalance: 100000, target: 500000 });
+    await addTransaction(first, { id: 'coffee', type: 'expense', amount: 15000, category: 'Food', date: '2026-11-12', account: 'Maya', account_id: 'maya', note: '', card_id: '' });
+    await addTransfer(first, { id: 'move', fromAccountId: 'maya', toAccountId: 'savings', amount: 10000, date: '2026-11-12', note: 'Save' });
+    await syncTransactions(first, 'user', signal, client);
+    assert.equal(await first.syncQueue.count(), 0);
+    assert.equal(remote.accounts.length, 2);
+    assert.equal(remote.transfers.length, 1);
+    assert.equal(remote.transactions.find(transaction => transaction.id === 'coffee').account_id, 'maya');
+
+    await syncTransactions(second, 'user', signal, client);
+    const maya = await second.accounts.get('maya');
+    assert.equal(maya.openingBalance, 50000);
+    assert.equal((await second.transfers.get('move')).amount, 10000);
+    assert.equal(accountBalance(maya, await second.transactions.toArray(), await second.transfers.toArray()), 25000);
+
+    await updateAccount(first, 'maya', { name: 'Maya Wallet' });
+    await syncTransactions(first, 'user', signal, client);
+    await syncTransactions(second, 'user', signal, client);
+    assert.equal((await second.accounts.get('maya')).name, 'Maya Wallet');
+
+    await deleteTransfer(second, 'move');
+    await syncTransactions(second, 'user', signal, client);
+    await syncTransactions(first, 'user', signal, client);
+    assert.equal(await first.transfers.get('move'), undefined);
+
+    await updateAccount(first, 'maya', { name: 'Maya Personal' });
+    remote.accounts.find(account => account.id === 'maya').name = 'Server edit';
+    await assert.rejects(syncTransactions(first, 'user', signal, client), /changed on another device/);
+    assert.equal((await first.accounts.get('maya')).name, 'Maya Personal');
+    assert.equal(await first.syncQueue.count(), 1);
+  } finally { await first.delete(); await second.delete(); }
+});
+
+function memoryClient(remote, userId = 'user') {
+  return {
+    auth: { getSession: async () => ({ data: { session: { user: { id: userId } } } }) },
+    from(table) {
+      const state = { filters: [], single: false, insert: null, update: null, remove: false, ignoreDuplicates: false, order: null, limit: null };
+      const rows = () => (remote[table] ||= []);
+      const query = {
+        select() { return query; },
+        insert(value) { state.insert = value; return query; },
+        upsert(value, options = {}) { state.insert = value; state.ignoreDuplicates = Boolean(options.ignoreDuplicates); return query; },
+        update(value) { state.update = value; return query; },
+        delete() { state.remove = true; return query; },
+        eq(key, value) { state.filters.push(row => row[key] === value); return query; },
+        is(key, value) { state.filters.push(row => (row[key] ?? null) === value); return query; },
+        gt(key, value) { state.filters.push(row => row[key] > value); return query; },
+        order(key) { state.order = key; return query; },
+        limit(value) { state.limit = value; return query; },
+        abortSignal() { return query; },
+        maybeSingle() { state.single = true; return query; },
+        then(resolve, reject) {
+          const list = rows();
+          if (state.insert) {
+            for (const item of Array.isArray(state.insert) ? state.insert : [state.insert]) {
+              const index = list.findIndex(row => row.id === item.id);
+              if (index >= 0) { if (!state.ignoreDuplicates) Object.assign(list[index], item); }
+              else list.push({ ...item });
+            }
+          }
+          let found = list.filter(row => state.filters.every(filter => filter(row)));
+          if (state.update) {
+            for (const row of found) Object.assign(row, state.update);
+            found = list.filter(row => state.filters.every(filter => filter(row)));
+          }
+          if (state.remove) {
+            for (const row of found) {
+              const index = list.indexOf(row);
+              if (index >= 0) list.splice(index, 1);
+            }
+            found = [];
+          }
+          if (state.order) found = [...found].sort((left, right) => String(left[state.order]).localeCompare(String(right[state.order])));
+          if (state.limit) found = found.slice(0, state.limit);
+          return Promise.resolve({ data: state.single ? found[0] || null : found, error: null }).then(resolve, reject);
+        },
+      };
+      return query;
+    },
+  };
+}
+
+test('recurring plans and bill pushes sync across devices', async () => {
+  const remote = { recurring_plans: [], reminders: [], transactions: [], accounts: [], transfers: [], cards: [], documents: [], payment_reminders: [] };
+  const client = memoryClient(remote);
+  const first = accountDb(crypto.randomUUID());
+  const second = accountDb(crypto.randomUUID());
+  const signal = new AbortController().signal;
+  const plan = { id: 'salary', kind: 'income', name: 'Salary', amount: 500000, category: 'Salary', accountId: 'maya', cardId: '', frequency: 'semimonthly', dayOne: 15, dayTwo: 31, weekday: null, startDate: '2026-11-01', endDate: '', nextDate: '2026-11-15', sendTime: '', autoPost: true, paused: false };
+  try {
+    await addAccount(first, { id: 'maya', name: 'Maya', type: 'ewallet', openingBalance: 0, target: null });
+    await addPlan(first, plan);
+    await syncTransactions(first, 'user', signal, client);
+    assert.equal(await first.syncQueue.count(), 0);
+    assert.equal(remote.recurring_plans[0].name, 'Salary');
+
+    await syncTransactions(second, 'user', signal, client);
+    assert.deepEqual(await second.recurringPlans.get('salary'), plan);
+
+    await updatePlan(first, 'salary', { nextDate: '2026-12-15' });
+    await syncTransactions(first, 'user', signal, client);
+    await syncTransactions(second, 'user', signal, client);
+    assert.equal((await second.recurringPlans.get('salary')).nextDate, '2026-12-15');
+
+    const bill = { ...plan, id: 'bill', kind: 'bill', name: 'Internet', autoPost: false, nextDate: '2026-11-20', sendTime: '08:00' };
+    await addPlan(second, bill);
+    await scheduleBillPush(second, bill);
+    await syncTransactions(second, 'user', signal, client);
+    assert.equal(remote.reminders.length, 1);
+    assert.equal(remote.reminders[0].user_id, 'user');
+    assert.equal(remote.reminders[0].title, 'Internet');
+    await cancelBillPush(second, bill);
+    await syncTransactions(second, 'user', signal, client);
+    assert.equal(remote.reminders.length, 0);
+
+    await updatePlan(second, 'bill', { deletedAt: '2026-11-21T00:00:00.000Z' }, bill);
+    await syncTransactions(second, 'user', signal, client);
+    assert.ok(remote.recurring_plans.find(item => item.id === 'bill').deleted_at);
+    await syncTransactions(first, 'user', signal, client);
+    assert.ok((await first.recurringPlans.get('bill')).deletedAt);
+
+    await updatePlan(first, 'salary', { name: 'Salary Updated' });
+    remote.recurring_plans.find(item => item.id === 'salary').name = 'Server salary';
+    await assert.rejects(syncTransactions(first, 'user', signal, client), /changed on another device/);
+    assert.equal((await first.recurringPlans.get('salary')).name, 'Salary Updated');
+    assert.equal(await first.syncQueue.count(), 1);
+  } finally { await first.delete(); await second.delete(); }
 });
