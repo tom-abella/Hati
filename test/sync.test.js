@@ -231,7 +231,7 @@ test('reminders and document details sync across devices and retain conflicting 
       const current = remote.payment_reminders.find(item => item.id === p.p_id);
       const conflict = current && current.version !== p.p_version && current.version !== p.p_previous_version;
       if (!conflict && (!current || current.version !== p.p_version)) {
-        const next = { id: p.p_id, title: p.p_title, due_date: p.p_due_date, paid: p.p_paid, card_id: p.p_card_id, amount: p.p_amount, send_at: p.p_send_at, version: p.p_version, deleted_at: p.p_deleted ? '2026-11-11T00:00:00Z' : null };
+        const next = { id: p.p_id, title: p.p_title, due_date: p.p_due_date, paid: p.p_paid, card_id: p.p_card_id, amount: p.p_amount, send_at: p.p_send_at, version: p.p_version, deleted_at: p.p_deleted ? '2026-11-11T00:00:00Z' : null, repeat_day: p.p_repeat_day || 0, series_id: p.p_series_id || null };
         if (current) Object.assign(current, next); else remote.payment_reminders.push(next);
       }
       return { abortSignal: async () => ({ error: conflict ? new Error('Reminder conflict') : null }) };
@@ -242,11 +242,13 @@ test('reminders and document details sync across devices and retain conflicting 
     const document = { id: 'document', type: 'bill', merchant: 'Store', date: '2026-11-01', dueDate: '2026-11-10', amount: 100, currency: 'PHP', name: 'receipt' };
     await first.documents.add(document);
     await first.syncQueue.add({ recordId: document.id, kind: 'document-create', record: documentPayload(document) });
-    await addReminder(first, { id: 'reminder', title: 'Card', dueDate: '2026-11-10', paid: false, cardId: 'card', amount: 100, sendAt: '' });
+    await addReminder(first, { id: 'reminder', title: 'Card', dueDate: '2026-11-10', paid: false, cardId: 'card', amount: 100, sendAt: '', repeatDay: 15, seriesId: 'series' });
     await syncTransactions(first, 'user', signal, client);
     await syncTransactions(second, 'user', signal, client);
     assert.deepEqual(await second.documents.get('document'), document);
     assert.equal((await second.reminders.get('reminder')).paid, false);
+    assert.equal((await second.reminders.get('reminder')).repeatDay, 15);
+    assert.equal((await second.reminders.get('reminder')).seriesId, 'series');
     const originalVersion = (await first.reminders.get('reminder')).syncVersion;
     await updateReminder(first, 'reminder', { title: 'Updated card', amount: 200 }, originalVersion);
     await syncTransactions(first, 'user', signal, client);

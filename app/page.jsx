@@ -3,13 +3,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { liveQuery } from 'dexie';
 import { accountDb } from '@/lib/db';
-import { money, toCentavos } from '@/lib/money';
-import { paymentStatus, reminderSendAt } from '@/lib/reminders';
+import { money, toCentavos, toNonNegativeCentavos } from '@/lib/money';
+import { manilaTime, nextMonthlyDate, paymentStatus, reminderSendAt } from '@/lib/reminders';
 import { availableCredit } from '@/lib/cards';
 import { ACCOUNT_TYPES, accountBalance, savingsProgress, totalBalance, validateAccount, validateTransfer } from '@/lib/accounts';
 import { accountDistribution, categoryTotals, monthlySeries, reportCsv, savingsRate } from '@/lib/reports';
 import { PLAN_FREQUENCIES, PLAN_KINDS, PLAN_WEEKDAYS, validatePlan } from '@/lib/plans';
-import { scheduleLabel } from '@/lib/recurrence';
+import { addDays, scheduleLabel } from '@/lib/recurrence';
 import { advancePlan, cancelBillPush, forecastPlans, postDueIncome, recordBillPayment, scheduleBillPush } from '@/lib/planning';
 import { loadSupplementary, statementPurchases, supplementarySpent } from '@/lib/supplementary';
 import { supabase } from '@/lib/supabase';
@@ -17,7 +17,7 @@ import ImageEntry from './image-entry';
 import TransactionEdit from './transaction-edit';
 import EnableNotificationsButton from './enable-notifications-button';
 import { AccountBars, CashFlowChart, CategoryChart } from './charts';
-import { addAccount, addCard, addPlan, addReminder, addSupplementaryTransaction, addTransaction, addTransfer, deleteTransaction, deleteTransfer, setReminderPaid, syncTransactions, updateAccount, updateCard, updatePlan, updateReminder, updateTransaction } from '@/lib/sync';
+import { addAccount, addCard, addPlan, addReminder, addSupplementaryTransaction, addTransaction, addTransfer, deleteTransaction, deleteTransfer, syncTransactions, updateAccount, updateCard, updatePlan, updateReminder, updateTransaction } from '@/lib/sync';
 
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 
@@ -617,6 +617,12 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
   const [statementReview, setStatementReview] = useState(null);
   const [error, setError] = useState('');
   const [date, setDate] = useState('');
+  const [repeat, setRepeat] = useState('');
+  const [repeatDay, setRepeatDay] = useState('');
+  const [editRepeat, setEditRepeat] = useState('');
+  const [editRepeatDay, setEditRepeatDay] = useState('');
+  const [paying, setPaying] = useState(null);
+  const [paymentAmount, setPaymentAmount] = useState('');
   const sharedController = useRef(null);
   const statementHeading = useRef(null);
   const reviewId = statementReview?.reminder.id;
@@ -640,43 +646,99 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
     try {
       const cardId = String(data.get('cardId') || '');
       if (cardId && !cards.some(card => card.id === cardId && !card.deletedAt)) throw new Error('Select a valid credit card.');
-      const amount = cardId ? toCentavos(String(data.get('amount'))) : 0;
+      const amount = toNonNegativeCentavos(String(data.get('amount')));
       const id = crypto.randomUUID();
       const time = String(data.get('notifyTime') || '');
-      const sendAt = time ? reminderSendAt(String(data.get('dueDate')), time) : '';
+      const monthlyDay = repeat === 'monthly' ? Number(data.get('repeatDay')) : 0;
+      if (repeat === 'monthly' && (!Number.isInteger(monthlyDay) || monthlyDay < 1 || monthlyDay > 31)) throw new Error('Choose a day between 1 and 31.');
+      let dueDate = monthlyDay ? nextMonthlyDate(monthlyDay, today()) : String(data.get('dueDate') || '');
+      if (!monthlyDay && !dueDate) throw new Error('Choose a due date.');
+      let sendAt = time ? reminderSendAt(dueDate, time) : '';
+      if (monthlyDay && sendAt && new Date(sendAt) <= new Date()) {
+        dueDate = nextMonthlyDate(monthlyDay, addDays(dueDate, 1));
+        sendAt = time ? reminderSendAt(dueDate, time) : '';
+      }
       const statementDate = String(data.get('statementDate') || '');
       if (statementDate && !cardId) throw new Error('Choose a primary card for a statement closing date.');
       if (sendAt && new Date(sendAt) <= new Date()) throw new Error('Choose a future notification time.');
-      await addReminder(db, { id, title, dueDate: data.get('dueDate'), paid: false, cardId, amount, sendAt, statementDate });
-      form.reset(); setError('');
+      await addReminder(db, { id, title, dueDate, paid: false, cardId, amount, sendAt, statementDate, repeatDay: monthlyDay, seriesId: monthlyDay ? id : '' });
+      form.reset(); setRepeat(''); setRepeatDay(''); setError('');
     } catch (err) { setError(err.issues?.[0]?.message || err.message || 'Could not save this reminder on this device.'); }
   }
 
+  async function removeFutureOccurrences(reminder) {
+    if (!reminder.seriesId) return;
+    const future = await db.reminders.filter(item => !item.deleted && !item.paid && item.seriesId === reminder.seriesId && item.dueDate > reminder.dueDate).toArray();
+    for (const item of future) await updateReminder(db, item.id, { deleted: true }, item.syncVersion);
+  }
+
+  async function scheduleNextReminder(reminder) {
+    if (!reminder.repeatDay) return;
+    const seriesId = reminder.seriesId || reminder.id;
+    if (await db.reminders.filter(item => !item.deleted && !item.paid && item.seriesId === seriesId && item.dueDate > reminder.dueDate).count()) return;
+    const afterDue = addDays(reminder.dueDate, 1);
+    const floor = afterDue > today() ? afterDue : today();
+    let dueDate = nextMonthlyDate(reminder.repeatDay, floor);
+    if (!dueDate) return;
+    const time = manilaTime(reminder.sendAt);
+    let sendAt = time ? reminderSendAt(dueDate, time) : '';
+    if (sendAt && new Date(sendAt) <= new Date()) {
+      dueDate = nextMonthlyDate(reminder.repeatDay, addDays(dueDate, 1));
+      sendAt = time ? reminderSendAt(dueDate, time) : '';
+    }
+    await addReminder(db, { id: crypto.randomUUID(), title: reminder.title, dueDate, paid: false, cardId: reminder.cardId || '', amount: reminder.amount || 0, sendAt, repeatDay: reminder.repeatDay, seriesId });
+  }
+
   async function markPaid(reminder) {
+    if (!reminder.paid && !reminder.amount) {
+      setPaying(reminder); setPaymentAmount(''); setError('');
+      return;
+    }
+    try { await payReminder(reminder, reminder.amount); }
+    catch (error) { if (!sharedController.current?.signal.aborted) setError(error.message || 'Could not update this reminder.'); }
+  }
+
+  async function recordPayment(event) {
+    event.preventDefault();
     try {
-      if (!reminder.paid && reminder.cardId) {
-        if (!navigator.onLine) throw new Error('Connect to review supplementary purchases before recording a card payment.');
-        if (await db.syncQueue.count()) throw new Error('Sync pending changes before recording this card payment.');
-        await syncTransactions(db, user.id, sharedController.current.signal);
+      const amount = toNonNegativeCentavos(paymentAmount);
+      if (!amount) throw new Error('Enter an amount greater than zero.');
+      const reminder = paying;
+      setPaying(null);
+      await payReminder(reminder, amount);
+    } catch (error) { setError(error.message || 'Could not update this reminder.'); }
+  }
+
+  async function payReminder(reminder, payAmount) {
+    if (!reminder.paid && reminder.cardId) {
+      if (!navigator.onLine) throw new Error('Connect to review supplementary purchases before recording a card payment.');
+      if (await db.syncQueue.count()) throw new Error('Sync pending changes before recording this card payment.');
+      await syncTransactions(db, user.id, sharedController.current.signal);
+      if (sharedController.current.signal.aborted) return;
+      if (await db.syncQueue.count()) throw new Error('Sync pending changes before recording this card payment.');
+      const fresh = await loadSupplementary(supabase, sharedController.current.signal);
+      if (sharedController.current.signal.aborted) return;
+      const hasSupplementary = fresh.cards.some(card => card.primary_card_id === reminder.cardId && card.owner_id === user.id && card.accepted_at);
+      if (hasSupplementary && !reminder.statementDate) throw new Error('Edit this reminder to add the statement closing date before paying.');
+      if (reminder.statementDate) {
+        if (reminder.statementDate > today()) throw new Error('The statement closing date cannot be in the future.');
+        const purchases = statementPurchases(reminder.cardId, reminder.statementDate, fresh.cards, fresh.transactions, fresh.allocations);
+        const alreadyPaid = new Set(fresh.primaryAllocations.map(item => item.transaction_id));
+        const primary = (await db.transactions.toArray()).filter(entry => entry.card_id === reminder.cardId && entry.type === 'expense' && entry.date <= reminder.statementDate && !alreadyPaid.has(entry.id));
         if (sharedController.current.signal.aborted) return;
-        if (await db.syncQueue.count()) throw new Error('Sync pending changes before recording this card payment.');
-        const fresh = await loadSupplementary(supabase, sharedController.current.signal);
-        if (sharedController.current.signal.aborted) return;
-        const hasSupplementary = fresh.cards.some(card => card.primary_card_id === reminder.cardId && card.owner_id === user.id && card.accepted_at);
-        if (hasSupplementary && !reminder.statementDate) throw new Error('Edit this reminder to add the statement closing date before paying.');
-        if (reminder.statementDate) {
-          if (reminder.statementDate > today()) throw new Error('The statement closing date cannot be in the future.');
-          const purchases = statementPurchases(reminder.cardId, reminder.statementDate, fresh.cards, fresh.transactions, fresh.allocations);
-          const alreadyPaid = new Set(fresh.primaryAllocations.map(item => item.transaction_id));
-          const primary = (await db.transactions.toArray()).filter(entry => entry.card_id === reminder.cardId && entry.type === 'expense' && entry.date <= reminder.statementDate && !alreadyPaid.has(entry.id));
-          if (sharedController.current.signal.aborted) return;
-          setStatementReview({ reminder, items: [...primary.map(entry => ({ ...entry, card: 'primary', selected: false })), ...purchases.map(entry => ({ ...entry, card: 'supplementary', selected: false }))] });
-          setError('');
-          return;
-        }
+        setStatementReview({ reminder, payAmount, items: [...primary.map(entry => ({ ...entry, card: 'primary', selected: false })), ...purchases.map(entry => ({ ...entry, card: 'supplementary', selected: false }))] });
+        setError('');
+        return;
       }
-      await setReminderPaid(db, reminder.id, !reminder.paid); setError('');
-    } catch (error) { if (!sharedController.current?.signal.aborted) setError(error.message || 'Could not update this reminder.'); }
+    }
+    if (reminder.paid) {
+      await updateReminder(db, reminder.id, { paid: false }, reminder.syncVersion);
+      await removeFutureOccurrences(reminder);
+    } else {
+      await updateReminder(db, reminder.id, { paid: true, ...(payAmount !== reminder.amount ? { amount: payAmount } : {}) }, reminder.syncVersion);
+      await scheduleNextReminder(reminder);
+    }
+    setError('');
   }
 
   async function confirmStatement(event) {
@@ -685,8 +747,10 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
       if (await db.syncQueue.count()) throw new Error('Sync pending changes before recording this card payment.');
       const selected = statementReview.items.filter(item => item.selected);
       const total = selected.reduce((sum, item) => sum + Number(item.amount), 0);
-      if (total > statementReview.reminder.amount) throw new Error('Selected purchases exceed the payment amount.');
-      await updateReminder(db, statementReview.reminder.id, { paid: true, statementAllocations: selected.map(item => ({ transactionId: item.id, card: item.card, amount: Number(item.amount) })) }, statementReview.reminder.syncVersion);
+      if (total > statementReview.payAmount) throw new Error('Selected purchases exceed the payment amount.');
+      const reminder = statementReview.reminder;
+      await updateReminder(db, reminder.id, { paid: true, amount: statementReview.payAmount, statementAllocations: selected.map(item => ({ transactionId: item.id, card: item.card, amount: Number(item.amount) })) }, reminder.syncVersion);
+      await scheduleNextReminder(reminder);
       setStatementReview(null); setError('');
     } catch (err) { setError(err.message || 'Could not record the statement payment.'); }
   }
@@ -699,33 +763,50 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
       if (!title) throw new Error('Enter a payment name.');
       const cardId = String(data.get('cardId') || '');
       if (cardId && cardId !== editing.cardId && !cards.some(card => card.id === cardId && !card.deletedAt)) throw new Error('Select a valid credit card.');
-      const amount = cardId ? toCentavos(String(data.get('amount'))) : 0;
-      const dueDate = String(data.get('dueDate'));
+      const amount = toNonNegativeCentavos(String(data.get('amount')));
+      const monthlyDay = editRepeat === 'monthly' ? Number(data.get('repeatDay')) : 0;
+      if (editRepeat === 'monthly' && (!Number.isInteger(monthlyDay) || monthlyDay < 1 || monthlyDay > 31)) throw new Error('Choose a day between 1 and 31.');
+      let dueDate = editing.dueDate;
+      if (monthlyDay) {
+        if (monthlyDay !== editing.repeatDay) dueDate = nextMonthlyDate(monthlyDay, today());
+      } else {
+        dueDate = String(data.get('dueDate') || '');
+        if (!dueDate) throw new Error('Choose a due date.');
+      }
       const statementDate = String(data.get('statementDate') || '');
       if (statementDate && !cardId) throw new Error('Choose a primary card for a statement closing date.');
       if (editing.paid && (statementDate !== (editing.statementDate || '') || cardId !== (editing.cardId || '') || amount !== editing.amount)) throw new Error('Undo the payment before changing its card, amount or statement date.');
       const time = String(data.get('notifyTime') || '');
-      const sendAt = time ? reminderSendAt(dueDate, time) : '';
+      let sendAt = time ? reminderSendAt(dueDate, time) : '';
+      if (monthlyDay && sendAt && new Date(sendAt) <= new Date()) {
+        dueDate = nextMonthlyDate(monthlyDay, addDays(dueDate, 1));
+        sendAt = time ? reminderSendAt(dueDate, time) : '';
+      }
       if (sendAt && sendAt !== (editing.sendAt || '') && new Date(sendAt) <= new Date()) throw new Error('Choose a future notification time.');
-      await updateReminder(db, editing.id, { title, dueDate, cardId, amount, sendAt, statementDate }, editing.syncVersion);
+      const seriesId = monthlyDay ? (editing.seriesId || editing.id) : '';
+      await updateReminder(db, editing.id, { title, dueDate, cardId, amount, sendAt, statementDate, repeatDay: monthlyDay, seriesId }, editing.syncVersion);
       setEditing(null); setError('');
     } catch (err) { setError(err.issues?.[0]?.message || err.message || 'Could not update this reminder.'); }
   }
 
   async function removeReminder(reminder) {
     if (!window.confirm(`Delete ${reminder.title}?${reminder.paid && reminder.cardId ? ' Its payment will no longer replenish the card balance.' : ''}`)) return;
-    try { await updateReminder(db, reminder.id, { deleted: true }, reminder.syncVersion); setEditing(null); setError(''); }
-    catch (err) { setError(err.message || 'Could not delete this reminder.'); }
+    try {
+      await updateReminder(db, reminder.id, { deleted: true }, reminder.syncVersion);
+      await removeFutureOccurrences(reminder);
+      setEditing(null); setError('');
+    } catch (err) { setError(err.message || 'Could not delete this reminder.'); }
   }
 
   const due = reminders.filter(reminder => !reminder.paid && reminder.dueDate <= date);
   useEffect(() => { onDueCount(due.length); }, [due.length, onDueCount]);
-  return <section className="panel reminder-panel"><span className="eyebrow">PAYMENT CHECKLIST</span><h2>Remind me</h2><p>Reminders sync to your account. Enable notifications and choose a time for an alert on the due date (Asia/Manila). Offline changes take effect on the server after sync.</p><EnableNotificationsButton user={user} onSignIn={onSignIn} />
+  return <section className="panel reminder-panel"><span className="eyebrow">PAYMENT CHECKLIST</span><h2>Remind me</h2><p>Reminders sync to your account. Enable notifications and choose a time for an alert on the due date (Asia/Manila). Monthly reminders repeat on the day you pick. Offline changes take effect on the server after sync.</p><EnableNotificationsButton user={user} onSignIn={onSignIn} />
     {due.length > 0 && <aside className="notice reminder-alert" role="status"><strong>{due.length} payment{due.length === 1 ? '' : 's'} due or overdue.</strong> Review your checklist below.</aside>}
-    <form onSubmit={add}><div className="row"><label>Payment name<input name="title" maxLength="80" required placeholder="e.g. Internet bill" /></label><label>Due date<input name="dueDate" type="date" required /></label></div><label>Notification time (Asia/Manila) <span className="optional">(optional)</span><input name="notifyTime" type="time" /></label><div className="row"><label>Credit card <span className="optional">(optional)</span><select name="cardId"><option value="">No credit card</option>{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={card.id}>{card.name}</option>)}</select></label><label>Card payment amount (PHP)<input name="amount" inputMode="decimal" placeholder="0.00" /></label></div><label>Statement closing date <span className="optional">(required when paying a shared card)</span><input name="statementDate" type="date" /></label><button type={db ? 'submit' : 'button'} onClick={db ? undefined : onSignIn}>{db ? 'Add reminder' : 'Sign in to save a reminder'}</button></form>
-    {editing && <form key={editing.id} onSubmit={saveEdit}><h2>Edit reminder</h2><div className="row"><label>Payment name<input name="title" maxLength="80" required defaultValue={editing.title} /></label><label>Due date<input name="dueDate" type="date" required defaultValue={editing.dueDate} /></label></div><label>Notification time (Asia/Manila) <span className="optional">(optional)</span><input name="notifyTime" type="time" defaultValue={editing.sendAt ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Manila', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(editing.sendAt)) : ''} /></label><div className="row"><label>Credit card <span className="optional">(optional)</span><select name="cardId" defaultValue={editing.cardId || ''}><option value="">No credit card</option>{cards.filter(card => !card.deletedAt || card.id === editing.cardId).map(card => <option key={card.id} value={card.id}>{card.name}{card.deletedAt ? ' (removed)' : ''}</option>)}</select></label><label>Card payment amount (PHP)<input name="amount" inputMode="decimal" defaultValue={editing.amount ? (editing.amount / 100).toFixed(2) : ''} placeholder="0.00" /></label></div><label>Statement closing date <span className="optional">(required when paying a shared card)</span><input name="statementDate" type="date" defaultValue={editing.statementDate || ''} /></label><div className="auth-actions"><button type="submit">Save changes</button><button type="button" className="secondary" onClick={() => setEditing(null)}>Cancel</button></div></form>}
-    {statementReview && <form onSubmit={confirmStatement}><h2 ref={statementHeading} tabIndex="-1">Review statement payment</h2><p>Select only purchases included in this bill. Earlier payments may not have recorded which purchases they covered. Later purchases remain outstanding.</p><p>Payment: {money(statementReview.reminder.amount)} · Closing date: {statementReview.reminder.statementDate}</p>{statementReview.items.length > 0 && <div className="auth-actions"><button type="button" className="secondary" onClick={() => setStatementReview(review => ({ ...review, items: review.items.map(item => ({ ...item, selected: true })) }))}>Select all listed</button><button type="button" className="secondary" onClick={() => setStatementReview(review => ({ ...review, items: review.items.map(item => ({ ...item, selected: false })) }))}>Clear selection</button></div>}{statementReview.items.map(item => <label className="history-select statement-item" key={`${item.card}-${item.id}`}><input type="checkbox" checked={item.selected} onChange={event => { const checked = event.target.checked; setStatementReview(review => ({ ...review, items: review.items.map(entry => entry.card === item.card && entry.id === item.id ? { ...entry, selected: checked } : entry) })); }} /> <span>{item.date} · {item.card === 'primary' ? 'Primary' : 'Supplementary'} · {item.category}{item.note ? ` · ${item.note}` : ''} · {money(Number(item.amount))}</span></label>)}<p>Selected: {money(statementReview.items.filter(item => item.selected).reduce((sum, item) => sum + Number(item.amount), 0))}. Only selected recorded purchases replenish estimated credit.</p><div className="auth-actions"><button type="submit">Confirm payment</button><button type="button" className="secondary" onClick={() => setStatementReview(null)}>Cancel</button></div></form>}
+    <form onSubmit={add}><div className="row"><label>Payment name<input name="title" maxLength="80" required placeholder="e.g. Internet bill" /></label>{repeat === 'monthly' ? <label key="repeat-day">Repeat monthly on day<input name="repeatDay" type="number" min="1" max="31" value={repeatDay} onChange={event => setRepeatDay(event.target.value)} required /></label> : <label key="due-date">Due date<input name="dueDate" type="date" required /></label>}</div><div className="row"><label>Repeat<select name="repeat" value={repeat} onChange={event => setRepeat(event.target.value)}><option value="">Once</option><option value="monthly">Every month</option></select></label><label>Notification time (Asia/Manila) <span className="optional">(optional)</span><input name="notifyTime" type="time" /></label></div><div className="row"><label>Credit card <span className="optional">(optional)</span><select name="cardId"><option value="">No credit card</option>{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={card.id}>{card.name}</option>)}</select></label><label>Card payment amount (PHP) <span className="optional">(optional)</span><input name="amount" inputMode="decimal" placeholder="0.00" /></label></div><label>Statement closing date <span className="optional">(required when paying a shared card)</span><input name="statementDate" type="date" /></label><button type={db ? 'submit' : 'button'} onClick={db ? undefined : onSignIn}>{db ? 'Add reminder' : 'Sign in to save a reminder'}</button></form>
+    {paying && <form key={paying.id} onSubmit={recordPayment}><h2>Record {paying.title}</h2><p>Enter the amount for this reminder.</p><label>Amount (PHP)<input name="amount" inputMode="decimal" required autoFocus value={paymentAmount} onChange={event => setPaymentAmount(event.target.value)} placeholder="0.00" /></label><div className="auth-actions"><button type="submit">Record payment</button><button type="button" className="secondary" onClick={() => setPaying(null)}>Cancel</button></div></form>}
+    {editing && <form key={editing.id} onSubmit={saveEdit}><h2>Edit reminder</h2><div className="row"><label>Payment name<input name="title" maxLength="80" required defaultValue={editing.title} /></label>{editRepeat === 'monthly' ? <label key="repeat-day">Repeat monthly on day<input name="repeatDay" type="number" min="1" max="31" value={editRepeatDay} onChange={event => setEditRepeatDay(event.target.value)} required /></label> : <label key="due-date">Due date<input name="dueDate" type="date" required defaultValue={editing.dueDate} /></label>}</div><div className="row"><label>Repeat<select name="repeat" value={editRepeat} onChange={event => setEditRepeat(event.target.value)}><option value="">Once</option><option value="monthly">Every month</option></select></label><label>Notification time (Asia/Manila) <span className="optional">(optional)</span><input name="notifyTime" type="time" defaultValue={manilaTime(editing.sendAt)} /></label></div><div className="row"><label>Credit card <span className="optional">(optional)</span><select name="cardId" defaultValue={editing.cardId || ''}><option value="">No credit card</option>{cards.filter(card => !card.deletedAt || card.id === editing.cardId).map(card => <option key={card.id} value={card.id}>{card.name}{card.deletedAt ? ' (removed)' : ''}</option>)}</select></label><label>Card payment amount (PHP) <span className="optional">(optional)</span><input name="amount" inputMode="decimal" defaultValue={editing.amount ? (editing.amount / 100).toFixed(2) : ''} placeholder="0.00" /></label></div><label>Statement closing date <span className="optional">(required when paying a shared card)</span><input name="statementDate" type="date" defaultValue={editing.statementDate || ''} /></label><div className="auth-actions"><button type="submit">Save changes</button><button type="button" className="secondary" onClick={() => setEditing(null)}>Cancel</button></div></form>}
+    {statementReview && <form onSubmit={confirmStatement}><h2 ref={statementHeading} tabIndex="-1">Review statement payment</h2><p>Select only purchases included in this bill. Earlier payments may not have recorded which purchases they covered. Later purchases remain outstanding.</p><p>Payment: {money(statementReview.payAmount)} · Closing date: {statementReview.reminder.statementDate}</p>{statementReview.items.length > 0 && <div className="auth-actions"><button type="button" className="secondary" onClick={() => setStatementReview(review => ({ ...review, items: review.items.map(item => ({ ...item, selected: true })) }))}>Select all listed</button><button type="button" className="secondary" onClick={() => setStatementReview(review => ({ ...review, items: review.items.map(item => ({ ...item, selected: false })) }))}>Clear selection</button></div>}{statementReview.items.map(item => <label className="history-select statement-item" key={`${item.card}-${item.id}`}><input type="checkbox" checked={item.selected} onChange={event => { const checked = event.target.checked; setStatementReview(review => ({ ...review, items: review.items.map(entry => entry.card === item.card && entry.id === item.id ? { ...entry, selected: checked } : entry) })); }} /> <span>{item.date} · {item.card === 'primary' ? 'Primary' : 'Supplementary'} · {item.category}{item.note ? ` · ${item.note}` : ''} · {money(Number(item.amount))}</span></label>)}<p>Selected: {money(statementReview.items.filter(item => item.selected).reduce((sum, item) => sum + Number(item.amount), 0))}. Only selected recorded purchases replenish estimated credit.</p><div className="auth-actions"><button type="submit">Confirm payment</button><button type="button" className="secondary" onClick={() => setStatementReview(null)}>Cancel</button></div></form>}
     {error && <p role="alert" className="error">{error}</p>}
-    {db && reminders.length > 0 && <ul>{reminders.map(reminder => <li key={reminder.id}><div><strong>{reminder.title}</strong><small>{reminder.dueDate} · {paymentStatus(reminder, date)}{reminder.sendAt ? ` · alert ${new Intl.DateTimeFormat('en-PH', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' }).format(new Date(reminder.sendAt))}` : ''}{reminder.cardId ? ` · ${cards.find(card => card.id === reminder.cardId)?.name || 'Credit card'} · ${money(reminder.amount)}` : ''}</small></div><ActionsMenu label={`Actions for ${reminder.title}`}><button type="button" onClick={() => markPaid(reminder)}>{reminder.paid ? 'Undo payment' : 'Mark paid'}</button><button type="button" onClick={() => { setEditing(reminder); setError(''); }}>Edit</button><button type="button" onClick={() => removeReminder(reminder)}>Delete</button></ActionsMenu></li>)}</ul>}
+    {db && reminders.length > 0 && <ul>{reminders.map(reminder => <li key={reminder.id}><div><strong>{reminder.title}</strong><small>{reminder.dueDate} · {paymentStatus(reminder, date)}{reminder.repeatDay ? ` · every month on ${reminder.repeatDay}` : ''}{reminder.sendAt ? ` · alert ${new Intl.DateTimeFormat('en-PH', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' }).format(new Date(reminder.sendAt))}` : ''}{reminder.cardId ? ` · ${cards.find(card => card.id === reminder.cardId)?.name || 'Credit card'}${reminder.amount ? ` · ${money(reminder.amount)}` : ''}` : ''}</small></div><ActionsMenu label={`Actions for ${reminder.title}`}><button type="button" onClick={() => markPaid(reminder)}>{reminder.paid ? 'Undo payment' : 'Mark paid'}</button><button type="button" onClick={() => { setEditing(reminder); setEditRepeat(reminder.repeatDay ? 'monthly' : ''); setEditRepeatDay(reminder.repeatDay || ''); setError(''); }}>Edit</button><button type="button" onClick={() => removeReminder(reminder)}>Delete</button></ActionsMenu></li>)}</ul>}
   </section>;
 }
