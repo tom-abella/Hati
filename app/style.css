@@ -42,3 +42,5 @@
 @media(max-width:820px){.report-grid{grid-template-columns:minmax(0,1fr)}}
 .plan-lists{margin-top:24px}.plan-lists>h2{margin-top:22px}.plan-lists ul{margin-top:10px}.account-type.income{background:#e3efe5;color:#2f6243}.account-type.bill{background:#fff0df;color:#8a5c24}
 .report-details{margin-top:18px}.report-details>summary{cursor:pointer;list-style:none;font-weight:700;color:#53665a}.report-details>summary::-webkit-details-marker{display:none}.report-details>summary::before{content:'▸';display:inline-block;margin-right:8px;color:#7ea88b}.report-details[open]>summary::before{content:'▾'}.report-details .report-grid{margin-top:18px;margin-bottom:0}.overview-savings{margin-top:22px;display:grid;gap:12px}.savings-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:12px;border-top:1px solid #eef2ed}.savings-row>div:first-child{flex:1;min-width:0}.savings-row .account-progress{max-width:100%}
+.panel h2{overflow-wrap:anywhere}
+@media(max-width:600px){.panel li .card-row-end,.panel li .entry-end{min-width:max-content}}
