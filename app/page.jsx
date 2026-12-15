@@ -10,12 +10,13 @@ import { ACCOUNT_TYPES, accountBalance, savingsProgress, totalBalance, validateA
 import { accountDistribution, categoryTotals, monthlySeries, reportCsv, savingsRate } from '@/lib/reports';
 import { PLAN_FREQUENCIES, PLAN_KINDS, PLAN_WEEKDAYS, validatePlan } from '@/lib/plans';
 import { addDays, scheduleLabel } from '@/lib/recurrence';
-import { advancePlan, cancelBillPush, forecastPlans, postDueIncome, recordBillPayment, scheduleBillPush } from '@/lib/planning';
+import { advancePlan, cancelBillPush, forecastPlans, postDueIncome, recordBillPayment, rolloverMonthlyReminders, scheduleBillPush } from '@/lib/planning';
 import { loadSupplementary, statementPurchases, supplementarySpent } from '@/lib/supplementary';
 import { supabase } from '@/lib/supabase';
 import ImageEntry from './image-entry';
 import TransactionEdit from './transaction-edit';
 import EnableNotificationsButton from './enable-notifications-button';
+import Split from './split';
 import { AccountBars, CashFlowChart, CategoryChart } from './charts';
 import { addAccount, addCard, addPlan, addReminder, addSupplementaryTransaction, addTransaction, addTransfer, deleteTransaction, deleteTransfer, syncTransactions, updateAccount, updateCard, updatePlan, updateReminder, updateTransaction } from '@/lib/sync';
 
@@ -117,6 +118,9 @@ function Budget({ user, onSignIn }) {
   const [accounts, setAccounts] = useState([]);
   const [transfers, setTransfers] = useState([]);
   const [plans, setPlans] = useState([]);
+  const [breakdowns, setBreakdowns] = useState([]);
+  const [splitParticipants, setSplitParticipants] = useState([]);
+  const [breakdownExpenses, setBreakdownExpenses] = useState([]);
   const [entryType, setEntryType] = useState('expense');
   const [funding, setFunding] = useState('account');
   const [online, setOnline] = useState(true);
@@ -138,14 +142,14 @@ function Budget({ user, onSignIn }) {
   useEffect(() => {
     setMonth(today().slice(0, 7));
     const requested = new URLSearchParams(window.location.search).get('section');
-    const requestedSection = ['Overview', 'Plan', 'Accounts', 'Transactions', 'Cards', 'Reminders'].find(item => item.toLowerCase() === String(requested).toLowerCase());
+    const requestedSection = ['Overview', 'Plan', 'Accounts', 'Transactions', 'Cards', 'Reminders', 'Split'].find(item => item.toLowerCase() === String(requested).toLowerCase());
     if (requestedSection) setSection(requestedSection);
     const updateOnline = () => setOnline(navigator.onLine);
     updateOnline();
     window.addEventListener('online', updateOnline);
     window.addEventListener('offline', updateOnline);
     const subscription = db && liveQuery(() => db.transactions.orderBy('date').reverse().toArray()).subscribe({ next: setEntries, error: () => setError('Could not read local storage.') });
-    const cardSubscription = db && liveQuery(async () => ({ cards: await db.cards.toArray(), reminders: await db.reminders.toArray(), accounts: await db.accounts.toArray(), transfers: await db.transfers.toArray(), plans: await db.recurringPlans.toArray() })).subscribe({ next: data => { setCards(data.cards); setReminders(data.reminders); setAccounts(data.accounts); setTransfers(data.transfers); setPlans(data.plans); }, error: () => setError('Could not read cards.') });
+    const cardSubscription = db && liveQuery(async () => ({ cards: await db.cards.toArray(), reminders: await db.reminders.toArray(), accounts: await db.accounts.toArray(), transfers: await db.transfers.toArray(), plans: await db.recurringPlans.toArray(), breakdowns: await db.breakdowns.toArray(), splitParticipants: await db.splitParticipants.toArray(), breakdownExpenses: await db.breakdownExpenses.toArray() })).subscribe({ next: data => { setCards(data.cards); setReminders(data.reminders); setAccounts(data.accounts); setTransfers(data.transfers); setPlans(data.plans); setBreakdowns(data.breakdowns); setSplitParticipants(data.splitParticipants); setBreakdownExpenses(data.breakdownExpenses); }, error: () => setError('Could not read cards.') });
     const sharedSubscription = db && liveQuery(() => db.sharedCache.get('records')).subscribe({ next: value => setShared(value?.data || null), error: () => setError('Could not read shared cards.') });
     return () => { window.removeEventListener('online', updateOnline); window.removeEventListener('offline', updateOnline); subscription?.unsubscribe(); cardSubscription?.unsubscribe(); sharedSubscription?.unsubscribe(); };
   }, [db]);
@@ -165,6 +169,10 @@ function Budget({ user, onSignIn }) {
         let failure;
         try { await syncTransactions(db, user.id, controller.signal); } catch (error) { failure = error; }
         if (!controller.signal.aborted) {
+          try {
+            const rolled = await rolloverMonthlyReminders(db, today().slice(0, 7));
+            if (rolled && !failure) requested = true;
+          } catch (error) { failure ||= error; }
           try {
             const sharedData = await loadSupplementary(supabase, controller.signal);
             if (!controller.signal.aborted) await db.sharedCache.put({ key: 'records', data: sharedData });
@@ -279,7 +287,7 @@ function Budget({ user, onSignIn }) {
 
   return <main>
     <header><div><span className="eyebrow">HATI / PERSONAL BUDGET</span><h1>A little more clarity.</h1><p>Your money, in one thoughtful place.</p></div><div className="account"><span className="status"><span className={online ? 'dot' : 'dot offline'} />{online ? 'Online' : 'Offline'}</span>{user ? <><span>{user.email}</span><button className="secondary" onClick={async () => { const { error } = await supabase.auth.signOut({ scope: 'local' }); if (error) setError(error.message); }}>Sign out</button></> : <button className="secondary" onClick={onSignIn}>Sign in</button>}</div></header>
-    <nav className="navigation" aria-label="Budget sections">{['Overview', 'Plan', 'Accounts', 'Transactions', 'Cards', 'Reminders'].map(item => <button type="button" key={item} aria-current={section === item ? 'page' : undefined} onClick={() => setSection(item)}>{item}</button>)}</nav>
+    <nav className="navigation" aria-label="Budget sections">{['Overview', 'Plan', 'Accounts', 'Transactions', 'Cards', 'Reminders', 'Split'].map(item => <button type="button" key={item} aria-current={section === item ? 'page' : undefined} onClick={() => setSection(item)}>{item}</button>)}</nav>
     <aside className="notice notice-with-action"><div><strong>Early preview.</strong> {user ? `Records: ${pending} pending change${pending === 1 ? '' : 's'}. Last successful sync: ${lastSync ? new Date(lastSync).toLocaleString() : 'never'}.` : 'Browse as a guest; sign in to save or view personal entries.'} {syncMessage} Scheduled notifications require setup and connectivity; offline changes take effect on the server after sync.</div>{user && <button type="button" className="secondary" disabled={!online} onClick={() => syncNow.current?.()}>Sync now</button>}</aside>
     {dueCount > 0 && section !== 'Reminders' && <aside className="notice notice-with-action" role="status"><strong>{dueCount} payment{dueCount === 1 ? '' : 's'} due or overdue.</strong><button className="secondary" onClick={() => setSection('Reminders')}>View reminders</button></aside>}
     {duePlanCount > 0 && section !== 'Plan' && <aside className="notice notice-with-action" role="status"><strong>{duePlanCount} recurring bill{duePlanCount === 1 ? '' : 's'} due or overdue.</strong><button className="secondary" onClick={() => setSection('Plan')}>View plan</button></aside>}
@@ -303,7 +311,7 @@ function Budget({ user, onSignIn }) {
       {error && <p role="alert" className="error">{error}</p>}<button type={user ? 'submit' : 'button'} onClick={user ? undefined : onSignIn}>{user ? 'Add transaction' : 'Sign in to save'} <span>→</span></button>
     </form></div><div hidden={entryMode !== 'image'}><ImageEntry db={db} cards={cards} accounts={accounts} onSignIn={onSignIn} /></div></section><section className="panel"><div className="list-heading"><div><span className="eyebrow">YOUR ACTIVITY</span><h2>Transactions</h2></div><button className="secondary" onClick={user ? exportCsv : onSignIn}>{user ? 'Export CSV' : 'Sign in'}</button></div><p>{user ? 'Showing locally available data for the selected month.' : 'Sign in to view your transactions on this device.'}</p>
     {current.length === 0 ? <div className="empty"><div>✳</div><strong>Nothing here yet</strong><p>Your transactions will show up here.</p></div> : <ul>{current.map(entry => <li key={entry.id}><div><strong>{entry.category}</strong><small>{entry.date}{entry.card_id ? ` · ${cards.find(card => card.id === entry.card_id)?.name || shared?.cards.find(card => card.id === entry.card_id)?.name || 'Credit card'}` : ''}{entry.account ? ` · ${entry.account}` : ''}{entry.note ? ` · ${entry.note}` : ''}</small></div><div className="entry-end"><strong className={entry.type === 'income' ? 'positive' : ''}>{entry.type === 'income' ? '+' : '−'}{money(entry.amount)}</strong>{!entry.supplementary && <button type="button" className="transaction-icon" aria-label={`Edit ${entry.category} transaction`} title="Edit transaction" onClick={() => setEditingEntry(entry)}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg></button>}{entry.pendingSync ? <small>Waiting to sync</small> : <button type="button" className="transaction-icon transaction-delete" aria-label={`Delete ${entry.category} transaction`} title="Delete transaction" onClick={() => remove(entry.id, entry.supplementary)}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 4v6m4-6v6"/></svg></button>}</div></li>)}</ul>}
-    </section></div></div><div hidden={section !== 'Plan'}><Plan db={db} plans={plans} accounts={accounts} cards={cards} onSignIn={onSignIn} /></div><div hidden={section !== 'Accounts'}><Accounts db={db} accounts={accounts} transfers={transfers} entries={entries} onSignIn={onSignIn} /></div><div hidden={section !== 'Cards'}><Cards db={db} user={user} cards={cards} entries={entries} reminders={reminders} shared={displayShared} onRefresh={() => syncNow.current?.()} onSignIn={onSignIn} /></div><div hidden={section !== 'Reminders'}><Reminders db={db} user={user} cards={cards} onSignIn={onSignIn} onDueCount={setDueCount} /></div><footer>Made for a little more peace of mind. <span>PHP · Asia/Manila</span></footer>
+    </section></div></div><div hidden={section !== 'Plan'}><Plan db={db} plans={plans} accounts={accounts} cards={cards} onSignIn={onSignIn} /></div><div hidden={section !== 'Accounts'}><Accounts db={db} accounts={accounts} transfers={transfers} entries={entries} onSignIn={onSignIn} /></div><div hidden={section !== 'Cards'}><Cards db={db} user={user} cards={cards} entries={entries} reminders={reminders} shared={displayShared} onRefresh={() => syncNow.current?.()} onSignIn={onSignIn} /></div><div hidden={section !== 'Reminders'}><Reminders db={db} user={user} cards={cards} onSignIn={onSignIn} onDueCount={setDueCount} /></div><div hidden={section !== 'Split'}><Split db={db} user={user} breakdowns={breakdowns} splitParticipants={splitParticipants} breakdownExpenses={breakdownExpenses} onSignIn={onSignIn} /></div><footer>Made for a little more peace of mind. <span>PHP · Asia/Manila</span></footer>
   </main>;
 }
 
@@ -661,32 +669,9 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
       const statementDate = String(data.get('statementDate') || '');
       if (statementDate && !cardId) throw new Error('Choose a primary card for a statement closing date.');
       if (sendAt && new Date(sendAt) <= new Date()) throw new Error('Choose a future notification time.');
-      await addReminder(db, { id, title, dueDate, paid: false, cardId, amount, sendAt, statementDate, repeatDay: monthlyDay, seriesId: monthlyDay ? id : '' });
+      await addReminder(db, { id, title, dueDate, paid: false, cardId, amount, sendAt, statementDate, repeatDay: monthlyDay, seriesId: monthlyDay ? id : '', repeatMonthly: Boolean(monthlyDay) });
       form.reset(); setRepeat(''); setRepeatDay(''); setError('');
     } catch (err) { setError(err.issues?.[0]?.message || err.message || 'Could not save this reminder on this device.'); }
-  }
-
-  async function removeFutureOccurrences(reminder) {
-    if (!reminder.seriesId) return;
-    const future = await db.reminders.filter(item => !item.deleted && !item.paid && item.seriesId === reminder.seriesId && item.dueDate > reminder.dueDate).toArray();
-    for (const item of future) await updateReminder(db, item.id, { deleted: true }, item.syncVersion);
-  }
-
-  async function scheduleNextReminder(reminder) {
-    if (!reminder.repeatDay) return;
-    const seriesId = reminder.seriesId || reminder.id;
-    if (await db.reminders.filter(item => !item.deleted && !item.paid && item.seriesId === seriesId && item.dueDate > reminder.dueDate).count()) return;
-    const afterDue = addDays(reminder.dueDate, 1);
-    const floor = afterDue > today() ? afterDue : today();
-    let dueDate = nextMonthlyDate(reminder.repeatDay, floor);
-    if (!dueDate) return;
-    const time = manilaTime(reminder.sendAt);
-    let sendAt = time ? reminderSendAt(dueDate, time) : '';
-    if (sendAt && new Date(sendAt) <= new Date()) {
-      dueDate = nextMonthlyDate(reminder.repeatDay, addDays(dueDate, 1));
-      sendAt = time ? reminderSendAt(dueDate, time) : '';
-    }
-    await addReminder(db, { id: crypto.randomUUID(), title: reminder.title, dueDate, paid: false, cardId: reminder.cardId || '', amount: reminder.amount || 0, sendAt, repeatDay: reminder.repeatDay, seriesId });
   }
 
   async function markPaid(reminder) {
@@ -732,11 +717,12 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
       }
     }
     if (reminder.paid) {
-      await updateReminder(db, reminder.id, { paid: false }, reminder.syncVersion);
-      await removeFutureOccurrences(reminder);
+      await setReminderPaid(db, reminder.id, false, undefined, reminder.syncVersion);
     } else {
-      await updateReminder(db, reminder.id, { paid: true, ...(payAmount !== reminder.amount ? { amount: payAmount } : {}) }, reminder.syncVersion);
-      await scheduleNextReminder(reminder);
+      if (payAmount !== reminder.amount) {
+        await updateReminder(db, reminder.id, { amount: payAmount }, reminder.syncVersion);
+      }
+      await setReminderPaid(db, reminder.id, true);
     }
     setError('');
   }
@@ -749,8 +735,11 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
       const total = selected.reduce((sum, item) => sum + Number(item.amount), 0);
       if (total > statementReview.payAmount) throw new Error('Selected purchases exceed the payment amount.');
       const reminder = statementReview.reminder;
-      await updateReminder(db, reminder.id, { paid: true, amount: statementReview.payAmount, statementAllocations: selected.map(item => ({ transactionId: item.id, card: item.card, amount: Number(item.amount) })) }, reminder.syncVersion);
-      await scheduleNextReminder(reminder);
+      if (statementReview.payAmount !== reminder.amount) {
+        await updateReminder(db, reminder.id, { amount: statementReview.payAmount }, reminder.syncVersion);
+      }
+      const currentReminder = await db.reminders.get(reminder.id);
+      await setReminderPaid(db, currentReminder.id, true, selected.map(item => ({ transactionId: item.id, card: item.card, amount: Number(item.amount) })));
       setStatementReview(null); setError('');
     } catch (err) { setError(err.message || 'Could not record the statement payment.'); }
   }
@@ -784,7 +773,7 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
       }
       if (sendAt && sendAt !== (editing.sendAt || '') && new Date(sendAt) <= new Date()) throw new Error('Choose a future notification time.');
       const seriesId = monthlyDay ? (editing.seriesId || editing.id) : '';
-      await updateReminder(db, editing.id, { title, dueDate, cardId, amount, sendAt, statementDate, repeatDay: monthlyDay, seriesId }, editing.syncVersion);
+      await updateReminder(db, editing.id, { title, dueDate, cardId, amount, sendAt, statementDate, repeatDay: monthlyDay, seriesId, repeatMonthly: Boolean(monthlyDay) }, editing.syncVersion);
       setEditing(null); setError('');
     } catch (err) { setError(err.issues?.[0]?.message || err.message || 'Could not update this reminder.'); }
   }
@@ -793,7 +782,6 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
     if (!window.confirm(`Delete ${reminder.title}?${reminder.paid && reminder.cardId ? ' Its payment will no longer replenish the card balance.' : ''}`)) return;
     try {
       await updateReminder(db, reminder.id, { deleted: true }, reminder.syncVersion);
-      await removeFutureOccurrences(reminder);
       setEditing(null); setError('');
     } catch (err) { setError(err.message || 'Could not delete this reminder.'); }
   }
@@ -807,6 +795,6 @@ function Reminders({ db, user, cards, onSignIn, onDueCount }) {
     {editing && <form key={editing.id} onSubmit={saveEdit}><h2>Edit reminder</h2><div className="row"><label>Payment name<input name="title" maxLength="80" required defaultValue={editing.title} /></label>{editRepeat === 'monthly' ? <label key="repeat-day">Repeat monthly on day<input name="repeatDay" type="number" min="1" max="31" value={editRepeatDay} onChange={event => setEditRepeatDay(event.target.value)} required /></label> : <label key="due-date">Due date<input name="dueDate" type="date" required defaultValue={editing.dueDate} /></label>}</div><div className="row"><label>Repeat<select name="repeat" value={editRepeat} onChange={event => setEditRepeat(event.target.value)}><option value="">Once</option><option value="monthly">Every month</option></select></label><label>Notification time (Asia/Manila) <span className="optional">(optional)</span><input name="notifyTime" type="time" defaultValue={manilaTime(editing.sendAt)} /></label></div><div className="row"><label>Credit card <span className="optional">(optional)</span><select name="cardId" defaultValue={editing.cardId || ''}><option value="">No credit card</option>{cards.filter(card => !card.deletedAt || card.id === editing.cardId).map(card => <option key={card.id} value={card.id}>{card.name}{card.deletedAt ? ' (removed)' : ''}</option>)}</select></label><label>Card payment amount (PHP) <span className="optional">(optional)</span><input name="amount" inputMode="decimal" defaultValue={editing.amount ? (editing.amount / 100).toFixed(2) : ''} placeholder="0.00" /></label></div><label>Statement closing date <span className="optional">(required when paying a shared card)</span><input name="statementDate" type="date" defaultValue={editing.statementDate || ''} /></label><div className="auth-actions"><button type="submit">Save changes</button><button type="button" className="secondary" onClick={() => setEditing(null)}>Cancel</button></div></form>}
     {statementReview && <form onSubmit={confirmStatement}><h2 ref={statementHeading} tabIndex="-1">Review statement payment</h2><p>Select only purchases included in this bill. Earlier payments may not have recorded which purchases they covered. Later purchases remain outstanding.</p><p>Payment: {money(statementReview.payAmount)} · Closing date: {statementReview.reminder.statementDate}</p>{statementReview.items.length > 0 && <div className="auth-actions"><button type="button" className="secondary" onClick={() => setStatementReview(review => ({ ...review, items: review.items.map(item => ({ ...item, selected: true })) }))}>Select all listed</button><button type="button" className="secondary" onClick={() => setStatementReview(review => ({ ...review, items: review.items.map(item => ({ ...item, selected: false })) }))}>Clear selection</button></div>}{statementReview.items.map(item => <label className="history-select statement-item" key={`${item.card}-${item.id}`}><input type="checkbox" checked={item.selected} onChange={event => { const checked = event.target.checked; setStatementReview(review => ({ ...review, items: review.items.map(entry => entry.card === item.card && entry.id === item.id ? { ...entry, selected: checked } : entry) })); }} /> <span>{item.date} · {item.card === 'primary' ? 'Primary' : 'Supplementary'} · {item.category}{item.note ? ` · ${item.note}` : ''} · {money(Number(item.amount))}</span></label>)}<p>Selected: {money(statementReview.items.filter(item => item.selected).reduce((sum, item) => sum + Number(item.amount), 0))}. Only selected recorded purchases replenish estimated credit.</p><div className="auth-actions"><button type="submit">Confirm payment</button><button type="button" className="secondary" onClick={() => setStatementReview(null)}>Cancel</button></div></form>}
     {error && <p role="alert" className="error">{error}</p>}
-    {db && reminders.length > 0 && <ul>{reminders.map(reminder => <li key={reminder.id}><div><strong>{reminder.title}</strong><small>{reminder.dueDate} · {paymentStatus(reminder, date)}{reminder.repeatDay ? ` · every month on ${reminder.repeatDay}` : ''}{reminder.sendAt ? ` · alert ${new Intl.DateTimeFormat('en-PH', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' }).format(new Date(reminder.sendAt))}` : ''}{reminder.cardId ? ` · ${cards.find(card => card.id === reminder.cardId)?.name || 'Credit card'}${reminder.amount ? ` · ${money(reminder.amount)}` : ''}` : ''}</small></div><ActionsMenu label={`Actions for ${reminder.title}`}><button type="button" onClick={() => markPaid(reminder)}>{reminder.paid ? 'Undo payment' : 'Mark paid'}</button><button type="button" onClick={() => { setEditing(reminder); setEditRepeat(reminder.repeatDay ? 'monthly' : ''); setEditRepeatDay(reminder.repeatDay || ''); setError(''); }}>Edit</button><button type="button" onClick={() => removeReminder(reminder)}>Delete</button></ActionsMenu></li>)}</ul>}
+    {db && reminders.length > 0 && <ul>{reminders.map(reminder => <li key={reminder.id}><div><strong>{reminder.title}</strong><small>{reminder.dueDate} · {paymentStatus(reminder, date)}{reminder.repeatMonthly || reminder.repeatDay ? ` · every month${reminder.repeatDay ? ` on ${reminder.repeatDay}` : ''}` : ''}{reminder.sendAt ? ` · alert ${new Intl.DateTimeFormat('en-PH', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Manila' }).format(new Date(reminder.sendAt))}` : ''}{reminder.cardId ? ` · ${cards.find(card => card.id === reminder.cardId)?.name || 'Credit card'}${reminder.amount ? ` · ${money(reminder.amount)}` : ''}` : ''}</small></div><ActionsMenu label={`Actions for ${reminder.title}`}><button type="button" onClick={() => markPaid(reminder)}>{reminder.paid ? 'Undo payment' : 'Mark paid'}</button><button type="button" onClick={() => { setEditing(reminder); setEditRepeat((reminder.repeatMonthly || reminder.repeatDay) ? 'monthly' : ''); setEditRepeatDay(reminder.repeatDay || (reminder.dueDate ? String(Number(reminder.dueDate.slice(8, 10))) : '')); setError(''); }}>Edit</button><button type="button" onClick={() => removeReminder(reminder)}>Delete</button></ActionsMenu></li>)}</ul>}
   </section>;
 }
