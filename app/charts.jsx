@@ -2,11 +2,12 @@
 
 import { useState } from 'react';
 import { ACCOUNT_TYPES } from '@/lib/accounts';
-import { money } from '@/lib/money';
+import { money, moneyHidden } from '@/lib/money';
 
 const COLORS = ['#294d3b', '#7ea88b', '#c9a227', '#c2703d', '#6b7f9e', '#a87b9b', '#8c9a6a', '#b55b5b', '#9a8f7a'];
 
 function compactMoney(value) {
+  if (moneyHidden()) return '₱••••';
   const pesos = Math.abs(value) / 100;
   const sign = value < 0 ? '−' : '';
   if (pesos >= 1_000_000) return `${sign}₱${(pesos / 1_000_000).toFixed(1)}M`;

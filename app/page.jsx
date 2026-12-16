@@ -3,9 +3,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { liveQuery } from 'dexie';
 import { accountDb } from '@/lib/db';
-import { money, toCentavos, toNonNegativeCentavos } from '@/lib/money';
+import { money, setMoneyHidden, toCentavos, toNonNegativeCentavos } from '@/lib/money';
 import { manilaTime, nextMonthlyDate, paymentStatus, reminderSendAt } from '@/lib/reminders';
 import { availableCredit } from '@/lib/cards';
+import { installmentNextPeriod } from '@/lib/installments';
 import { ACCOUNT_TYPES, accountBalance, savingsProgress, totalBalance, validateAccount, validateTransfer } from '@/lib/accounts';
 import { accountDistribution, categoryTotals, monthlySeries, reportCsv, savingsRate } from '@/lib/reports';
 import { PLAN_FREQUENCIES, PLAN_KINDS, PLAN_WEEKDAYS, validatePlan } from '@/lib/plans';
@@ -17,8 +18,9 @@ import ImageEntry from './image-entry';
 import TransactionEdit from './transaction-edit';
 import EnableNotificationsButton from './enable-notifications-button';
 import Split from './split';
+import Installments from './installments';
 import { AccountBars, CashFlowChart, CategoryChart } from './charts';
-import { addAccount, addCard, addPlan, addReminder, addSupplementaryTransaction, addTransaction, addTransfer, deleteTransaction, deleteTransfer, syncTransactions, updateAccount, updateCard, updatePlan, updateReminder, updateTransaction } from '@/lib/sync';
+import { addAccount, addCard, addPlan, addReminder, addSupplementaryTransaction, addTransaction, addTransfer, deleteTransaction, deleteTransfer, postDueInstallments, repayCard, syncTransactions, updateAccount, updateCard, updatePlan, updateReminder, updateTransaction } from '@/lib/sync';
 
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 
@@ -121,7 +123,13 @@ function Budget({ user, onSignIn }) {
   const [breakdowns, setBreakdowns] = useState([]);
   const [splitParticipants, setSplitParticipants] = useState([]);
   const [breakdownExpenses, setBreakdownExpenses] = useState([]);
+  const [installments, setInstallments] = useState([]);
   const [entryType, setEntryType] = useState('expense');
+  const [amount, setAmount] = useState('');
+  const [repayCardId, setRepayCardId] = useState('');
+  const [repayPlanId, setRepayPlanId] = useState('');
+  const [repayAccountId, setRepayAccountId] = useState('');
+  const [hideAmounts, setHideAmounts] = useState(false);
   const [funding, setFunding] = useState('account');
   const [online, setOnline] = useState(true);
   const [error, setError] = useState('');
@@ -149,10 +157,18 @@ function Budget({ user, onSignIn }) {
     window.addEventListener('online', updateOnline);
     window.addEventListener('offline', updateOnline);
     const subscription = db && liveQuery(() => db.transactions.orderBy('date').reverse().toArray()).subscribe({ next: setEntries, error: () => setError('Could not read local storage.') });
-    const cardSubscription = db && liveQuery(async () => ({ cards: await db.cards.toArray(), reminders: await db.reminders.toArray(), accounts: await db.accounts.toArray(), transfers: await db.transfers.toArray(), plans: await db.recurringPlans.toArray(), breakdowns: await db.breakdowns.toArray(), splitParticipants: await db.splitParticipants.toArray(), breakdownExpenses: await db.breakdownExpenses.toArray() })).subscribe({ next: data => { setCards(data.cards); setReminders(data.reminders); setAccounts(data.accounts); setTransfers(data.transfers); setPlans(data.plans); setBreakdowns(data.breakdowns); setSplitParticipants(data.splitParticipants); setBreakdownExpenses(data.breakdownExpenses); }, error: () => setError('Could not read cards.') });
+    const cardSubscription = db && liveQuery(async () => ({ cards: await db.cards.toArray(), reminders: await db.reminders.toArray(), accounts: await db.accounts.toArray(), transfers: await db.transfers.toArray(), plans: await db.recurringPlans.toArray(), breakdowns: await db.breakdowns.toArray(), splitParticipants: await db.splitParticipants.toArray(), breakdownExpenses: await db.breakdownExpenses.toArray(), installments: await db.installments.toArray() })).subscribe({ next: data => { setCards(data.cards); setReminders(data.reminders); setAccounts(data.accounts); setTransfers(data.transfers); setPlans(data.plans); setBreakdowns(data.breakdowns); setSplitParticipants(data.splitParticipants); setBreakdownExpenses(data.breakdownExpenses); setInstallments(data.installments); }, error: () => setError('Could not read cards.') });
     const sharedSubscription = db && liveQuery(() => db.sharedCache.get('records')).subscribe({ next: value => setShared(value?.data || null), error: () => setError('Could not read shared cards.') });
     return () => { window.removeEventListener('online', updateOnline); window.removeEventListener('offline', updateOnline); subscription?.unsubscribe(); cardSubscription?.unsubscribe(); sharedSubscription?.unsubscribe(); };
   }, [db]);
+
+  useEffect(() => {
+    let stored = false;
+    try { stored = window.localStorage.getItem('hati.hideAmounts') === '1'; } catch { stored = false; }
+    setMoneyHidden(stored);
+    setHideAmounts(stored);
+    return () => setMoneyHidden(false);
+  }, []);
 
   useEffect(() => {
     if (!db || !user) return;
@@ -210,13 +226,48 @@ function Budget({ user, onSignIn }) {
     return () => { cancelled = true; };
   }, [db, user, plans, accounts]);
 
+  useEffect(() => {
+    if (!db || !user || !installments?.length) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const count = await postDueInstallments(db, installments, accounts, today());
+        if (count && !cancelled) setSyncMessage(`${count} installment payment${count === 1 ? ' was' : 's were'} posted automatically.`);
+      } catch (err) {
+        if (!cancelled) setSyncMessage(`Could not auto-post installments: ${err.message || 'try again when online.'}`);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [db, user, installments, accounts]);
+
   async function addEntry(event) {
     event.preventDefault();
     if (!user) { onSignIn(); return; }
     const form = event.currentTarget;
     const data = new FormData(form);
     try {
-      const amount = toCentavos(String(data.get('amount')));
+      const centavos = toCentavos(String(data.get('amount')));
+      if (data.get('type') === 'card_payment') {
+        const card = cards.find(item => item.id === repayCardId && !item.deletedAt);
+        if (!card) throw new Error('Choose a credit card to repay.');
+        const account = accounts.find(item => item.id === repayAccountId && !item.deletedAt);
+        if (!account) throw new Error('Choose an account.');
+        const plan = repayPlanId ? installments.find(item => item.id === repayPlanId && !item.deletedAt && item.cardId === card.id) : null;
+        if (repayPlanId && !plan) throw new Error('Choose a valid installment plan.');
+        const date = String(data.get('date') || '');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Choose a date.');
+        const note = String(data.get('note') || '').trim();
+        if (note.length > 250) throw new Error('Keep the note to 250 characters or fewer.');
+        await repayCard(db, { card, plan, amount: centavos, account, date, note });
+        form.reset();
+        setAmount('');
+        setRepayCardId('');
+        setRepayPlanId('');
+        setRepayAccountId('');
+        setEntryType('expense');
+        setError('');
+        return;
+      }
       const category = String(data.get('category')).trim();
       if (!category) throw new Error('Enter a category.');
       const cardId = String(data.get('card_id') || '');
@@ -227,11 +278,12 @@ function Budget({ user, onSignIn }) {
       if (cardId && (data.get('type') !== 'expense' || (!supplementary && !cards.some(card => card.id === cardId && !card.deletedAt)))) throw new Error('Select a valid credit card for an expense.');
       if (!cardId && !account) throw new Error('Choose an account or a credit card.');
       if (cardId && accountId) throw new Error('Choose either an account or a credit card.');
-      const record = { id: crypto.randomUUID(), type: data.get('type'), amount, category, date: data.get('date'), account: account?.name || '', account_id: account?.id || '', note: String(data.get('note')).trim(), card_id: cardId };
+      const record = { id: crypto.randomUUID(), type: data.get('type'), amount: centavos, category, date: data.get('date'), account: account?.name || '', account_id: account?.id || '', note: String(data.get('note')).trim(), card_id: cardId };
       if (supplementary) {
         await addSupplementaryTransaction(db, record);
       } else await addTransaction(db, record);
       form.reset();
+      setAmount('');
       setEntryType('expense');
       setFunding('account');
       setError('');
@@ -274,6 +326,9 @@ function Budget({ user, onSignIn }) {
   const overviewCategories = categoryTotals(overviewMonthEntries, 6);
   const overviewDistribution = accountDistribution(accounts, entries, transfers);
   const overviewSavings = accounts.filter(account => !account.deletedAt && account.type === 'savings');
+  const repayPlans = repayCardId ? (installments || []).filter(plan => !plan.deletedAt && plan.cardId === repayCardId && installmentNextPeriod(plan, entries) != null).sort((left, right) => String(installmentNextPeriod(left, entries)?.dueDate || '').localeCompare(String(installmentNextPeriod(right, entries)?.dueDate || ''))) : [];
+  const selectedRepayPlan = repayPlans.find(plan => plan.id === repayPlanId) || null;
+  const selectedRepayPeriod = selectedRepayPlan ? installmentNextPeriod(selectedRepayPlan, entries) : null;
 
   function exportCsv() {
     const rows = [['Date', 'Type', 'Category', 'Amount (PHP)', 'Account', 'Note'], ...current.map(e => [e.date, e.type, e.category, (e.amount / 100).toFixed(2), e.account, e.note])];
@@ -285,8 +340,15 @@ function Budget({ user, onSignIn }) {
     downloadCsv(`hati-report-${month}.csv`, reportCsv(overviewSeries, overviewCategories.categories));
   }
 
+  function toggleHideAmounts() {
+    const next = !hideAmounts;
+    setHideAmounts(next);
+    setMoneyHidden(next);
+    try { window.localStorage.setItem('hati.hideAmounts', next ? '1' : '0'); } catch {}
+  }
+
   return <main>
-    <header><div><span className="eyebrow">HATI / PERSONAL BUDGET</span><h1>A little more clarity.</h1><p>Your money, in one thoughtful place.</p></div><div className="account"><span className="status"><span className={online ? 'dot' : 'dot offline'} />{online ? 'Online' : 'Offline'}</span>{user ? <><span>{user.email}</span><button className="secondary" onClick={async () => { const { error } = await supabase.auth.signOut({ scope: 'local' }); if (error) setError(error.message); }}>Sign out</button></> : <button className="secondary" onClick={onSignIn}>Sign in</button>}</div></header>
+    <header><div><span className="eyebrow">HATI / PERSONAL BUDGET</span><h1>A little more clarity.</h1><p>Your money, in one thoughtful place.</p></div><div className="account"><span className="status"><span className={online ? 'dot' : 'dot offline'} />{online ? 'Online' : 'Offline'}</span><button type="button" className="secondary" aria-pressed={hideAmounts} aria-label={hideAmounts ? 'Show amounts' : 'Hide amounts'} title={hideAmounts ? 'Show amounts' : 'Hide amounts'} onClick={toggleHideAmounts}>{hideAmounts ? 'Show amounts' : 'Hide amounts'}</button>{user ? <><span>{user.email}</span><button className="secondary" onClick={async () => { const { error } = await supabase.auth.signOut({ scope: 'local' }); if (error) setError(error.message); }}>Sign out</button></> : <button className="secondary" onClick={onSignIn}>Sign in</button>}</div></header>
     <nav className="navigation" aria-label="Budget sections">{['Overview', 'Plan', 'Accounts', 'Transactions', 'Cards', 'Reminders', 'Split'].map(item => <button type="button" key={item} aria-current={section === item ? 'page' : undefined} onClick={() => setSection(item)}>{item}</button>)}</nav>
     <aside className="notice notice-with-action"><div><strong>Early preview.</strong> {user ? `Records: ${pending} pending change${pending === 1 ? '' : 's'}. Last successful sync: ${lastSync ? new Date(lastSync).toLocaleString() : 'never'}.` : 'Browse as a guest; sign in to save or view personal entries.'} {syncMessage} Scheduled notifications require setup and connectivity; offline changes take effect on the server after sync.</div>{user && <button type="button" className="secondary" disabled={!online} onClick={() => syncNow.current?.()}>Sync now</button>}</aside>
     {dueCount > 0 && section !== 'Reminders' && <aside className="notice notice-with-action" role="status"><strong>{dueCount} payment{dueCount === 1 ? '' : 's'} due or overdue.</strong><button className="secondary" onClick={() => setSection('Reminders')}>View reminders</button></aside>}
@@ -302,16 +364,24 @@ function Budget({ user, onSignIn }) {
     <section className="heading"><div><span className="eyebrow">YOUR ACTIVITY</span><h2>Transactions</h2></div><label>Month <input aria-label="Transaction month" type="month" value={month} onChange={e => setMonth(e.target.value)} /></label></section>
     {editingEntry && <TransactionEdit key={editingEntry.id} entry={editingEntry} accounts={accounts} onCancel={() => setEditingEntry(null)} onSave={async (id, changes) => { await updateTransaction(db, id, changes); setEditingEntry(null); }} />}
     <div className="columns"><section className="panel"><span className="eyebrow">KEEP TRACK</span><h2>Add a transaction</h2><p>Record income or an expense in Philippine pesos.</p><div className="entry-mode" role="group" aria-label="Transaction entry method"><button type="button" className="secondary" aria-pressed={entryMode === 'manual'} onClick={() => setEntryMode('manual')}>Manual entry</button><button type="button" className="secondary" aria-pressed={entryMode === 'image'} onClick={() => setEntryMode('image')}>Upload image</button></div><div hidden={entryMode !== 'manual'}><form onSubmit={addEntry}>
-      <div className="row"><label>Type<select name="type" value={entryType} onChange={e => { setEntryType(e.target.value); if (e.target.value === 'income') setFunding('account'); }}><option value="expense">Expense</option><option value="income">Income</option></select></label><label>Amount (PHP)<input name="amount" type="text" inputMode="decimal" placeholder="0.00" required /></label></div>
-      <div className="row"><label>Category<input name="category" placeholder="e.g. Groceries" maxLength="80" required /></label><label>Date<input name="date" type="date" defaultValue={today()} required /></label></div>
-      <div className="entry-mode" role="group" aria-label="Funding source"><button type="button" className="secondary" aria-pressed={funding === 'account'} onClick={() => setFunding('account')}>Account</button>{entryType === 'expense' && <button type="button" className="secondary" aria-pressed={funding === 'card'} onClick={() => setFunding('card')}>Credit card</button>}</div>
-      {funding === 'account' ? <label>Account<select name="account_id" required defaultValue=""><option value="" disabled>Choose an account</option>{accounts.filter(account => !account.deletedAt).map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label> : <label>Credit card<select name="card_id" required defaultValue=""><option value="" disabled>Choose a credit card</option>{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={card.id}>{card.name}</option>)}{shared?.cards.filter(card => card.accepted_at && !card.revoked_at).map(card => <option key={card.id} value={card.id}>{card.name} (supplementary)</option>)}</select></label>}
-      {accounts.every(account => account.deletedAt) && <p className="field-note">No accounts yet. <button type="button" className="link-button" onClick={() => setSection('Accounts')}>Add one under Accounts</button> to track cash, wallets and savings.</p>}
-      <label>Note <span className="optional">(optional)</span><input name="note" placeholder="Add a note" maxLength="250" /></label>
-      {error && <p role="alert" className="error">{error}</p>}<button type={user ? 'submit' : 'button'} onClick={user ? undefined : onSignIn}>{user ? 'Add transaction' : 'Sign in to save'} <span>→</span></button>
+      <div className="row"><label>Type<select name="type" value={entryType} onChange={e => { const next = e.target.value; setEntryType(next); if (next === 'income' || next === 'card_payment') setFunding('account'); if (next !== 'card_payment') setRepayPlanId(''); setError(''); }}><option value="expense">Expense</option><option value="income">Income</option><option value="card_payment">Repay card</option></select></label><label>Amount (PHP)<input name="amount" type="text" inputMode="decimal" placeholder="0.00" required value={amount} onChange={e => setAmount(e.target.value)} /></label></div>
+      {entryType === 'card_payment' ? <>
+        <div className="row"><label>Card to repay<select name="repay_card_id" required value={repayCardId} onChange={e => { setRepayCardId(e.target.value); setRepayPlanId(''); setError(''); }}><option value="" disabled>Choose a credit card</option>{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={card.id}>{card.name}</option>)}</select></label><label>From account<select name="account_id" required value={repayAccountId} onChange={e => setRepayAccountId(e.target.value)}><option value="" disabled>Choose an account</option>{accounts.filter(account => !account.deletedAt).map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label></div>
+        {repayPlans.length > 0 && <><label>Apply to installment<select name="plan_id" value={repayPlanId} onChange={e => { const next = e.target.value; setRepayPlanId(next); setError(''); const plan = repayPlans.find(item => item.id === next); const period = plan ? installmentNextPeriod(plan, entries) : null; if (period) { setAmount((period.total / 100).toFixed(2)); if (!repayAccountId || !accounts.some(account => account.id === repayAccountId && !account.deletedAt)) setRepayAccountId(plan.accountId || ''); } }}><option value="">Plain repayment</option>{repayPlans.map(plan => { const period = installmentNextPeriod(plan, entries); return <option key={plan.id} value={plan.id}>Pay {plan.name} · {period.index + 1}/{plan.months} – {money(period.total)}</option>; })}</select></label>{selectedRepayPlan && selectedRepayPeriod && <p className="field-note">Next: payment {selectedRepayPeriod.index + 1} of {selectedRepayPlan.months} · {money(selectedRepayPeriod.total)} · due {selectedRepayPeriod.dueDate}{selectedRepayPlan.autoPost ? ' · auto-pays on the due date' : ''}<br />The amount first pays this month&apos;s installment and following months oldest-first; anything left over is recorded as a plain card repayment.</p>}</>}
+        <label>Date<input name="date" type="date" defaultValue={today()} required /></label>
+        <label>Note <span className="optional">(optional)</span><input name="note" placeholder="Add a note" maxLength="250" /></label>
+        <p className="field-note">Adds the amount back to the card&apos;s available credit and deducts it from the account. Not counted as income or spending. Category: Card payment.</p>
+      </> : <>
+        <div className="row"><label>Category<input name="category" placeholder="e.g. Groceries" maxLength="80" required /></label><label>Date<input name="date" type="date" defaultValue={today()} required /></label></div>
+        <div className="entry-mode" role="group" aria-label="Funding source"><button type="button" className="secondary" aria-pressed={funding === 'account'} onClick={() => setFunding('account')}>Account</button>{entryType === 'expense' && <button type="button" className="secondary" aria-pressed={funding === 'card'} onClick={() => setFunding('card')}>Credit card</button>}</div>
+        {funding === 'account' ? <label>Account<select name="account_id" required defaultValue=""><option value="" disabled>Choose an account</option>{accounts.filter(account => !account.deletedAt).map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label> : <label>Credit card<select name="card_id" required defaultValue=""><option value="" disabled>Choose a credit card</option>{cards.filter(card => !card.deletedAt).map(card => <option key={card.id} value={card.id}>{card.name}</option>)}{shared?.cards.filter(card => card.accepted_at && !card.revoked_at).map(card => <option key={card.id} value={card.id}>{card.name} (supplementary)</option>)}</select></label>}
+        {accounts.every(account => account.deletedAt) && <p className="field-note">No accounts yet. <button type="button" className="link-button" onClick={() => setSection('Accounts')}>Add one under Accounts</button> to track cash, wallets and savings.</p>}
+        <label>Note <span className="optional">(optional)</span><input name="note" placeholder="Add a note" maxLength="250" /></label>
+      </>}
+      {error && <p role="alert" className="error">{error}</p>}<button type={user ? 'submit' : 'button'} onClick={user ? undefined : onSignIn}>{user ? (entryType === 'card_payment' ? 'Repay card' : 'Add transaction') : 'Sign in to save'} <span>→</span></button>
     </form></div><div hidden={entryMode !== 'image'}><ImageEntry db={db} cards={cards} accounts={accounts} onSignIn={onSignIn} /></div></section><section className="panel"><div className="list-heading"><div><span className="eyebrow">YOUR ACTIVITY</span><h2>Transactions</h2></div><button className="secondary" onClick={user ? exportCsv : onSignIn}>{user ? 'Export CSV' : 'Sign in'}</button></div><p>{user ? 'Showing locally available data for the selected month.' : 'Sign in to view your transactions on this device.'}</p>
     {current.length === 0 ? <div className="empty"><div>✳</div><strong>Nothing here yet</strong><p>Your transactions will show up here.</p></div> : <ul>{current.map(entry => <li key={entry.id}><div><strong>{entry.category}</strong><small>{entry.date}{entry.card_id ? ` · ${cards.find(card => card.id === entry.card_id)?.name || shared?.cards.find(card => card.id === entry.card_id)?.name || 'Credit card'}` : ''}{entry.account ? ` · ${entry.account}` : ''}{entry.note ? ` · ${entry.note}` : ''}</small></div><div className="entry-end"><strong className={entry.type === 'income' ? 'positive' : ''}>{entry.type === 'income' ? '+' : '−'}{money(entry.amount)}</strong>{!entry.supplementary && <button type="button" className="transaction-icon" aria-label={`Edit ${entry.category} transaction`} title="Edit transaction" onClick={() => setEditingEntry(entry)}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg></button>}{entry.pendingSync ? <small>Waiting to sync</small> : <button type="button" className="transaction-icon transaction-delete" aria-label={`Delete ${entry.category} transaction`} title="Delete transaction" onClick={() => remove(entry.id, entry.supplementary)}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 4v6m4-6v6"/></svg></button>}</div></li>)}</ul>}
-    </section></div></div><div hidden={section !== 'Plan'}><Plan db={db} plans={plans} accounts={accounts} cards={cards} onSignIn={onSignIn} /></div><div hidden={section !== 'Accounts'}><Accounts db={db} accounts={accounts} transfers={transfers} entries={entries} onSignIn={onSignIn} /></div><div hidden={section !== 'Cards'}><Cards db={db} user={user} cards={cards} entries={entries} reminders={reminders} shared={displayShared} onRefresh={() => syncNow.current?.()} onSignIn={onSignIn} /></div><div hidden={section !== 'Reminders'}><Reminders db={db} user={user} cards={cards} onSignIn={onSignIn} onDueCount={setDueCount} /></div><div hidden={section !== 'Split'}><Split db={db} user={user} breakdowns={breakdowns} splitParticipants={splitParticipants} breakdownExpenses={breakdownExpenses} onSignIn={onSignIn} /></div><footer>Made for a little more peace of mind. <span>PHP · Asia/Manila</span></footer>
+    </section></div></div><div hidden={section !== 'Plan'}><Plan db={db} plans={plans} accounts={accounts} cards={cards} onSignIn={onSignIn} /></div><div hidden={section !== 'Accounts'}><Accounts db={db} accounts={accounts} transfers={transfers} entries={entries} onSignIn={onSignIn} /></div><div hidden={section !== 'Cards'}><Cards db={db} user={user} cards={cards} accounts={accounts} entries={entries} reminders={reminders} shared={displayShared} installments={installments} onRefresh={() => syncNow.current?.()} onSignIn={onSignIn} /></div><div hidden={section !== 'Reminders'}><Reminders db={db} user={user} cards={cards} onSignIn={onSignIn} onDueCount={setDueCount} /></div><div hidden={section !== 'Split'}><Split db={db} user={user} breakdowns={breakdowns} splitParticipants={splitParticipants} breakdownExpenses={breakdownExpenses} onSignIn={onSignIn} /></div><footer>Made for a little more peace of mind. <span>PHP · Asia/Manila</span></footer>
   </main>;
 }
 
@@ -539,7 +609,7 @@ function ActionsMenu({ label, children }) {
   return <details className="actions-menu" onClick={event => { if (event.target.closest('button')) event.currentTarget.open = false; }}><summary aria-label={label} title={label}>⋯</summary><div className="actions-menu-items">{children}</div></details>;
 }
 
-function Cards({ db, user, cards, entries, reminders, shared, onRefresh, onSignIn }) {
+function Cards({ db, user, cards, accounts, entries, reminders, shared, installments, onRefresh, onSignIn }) {
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(null);
   async function add(event) {
@@ -573,6 +643,7 @@ function Cards({ db, user, cards, entries, reminders, shared, onRefresh, onSignI
     {error && <p role="alert" className="error">{error}</p>}
     {editing && <form key={editing.id} onSubmit={saveEdit}><h2>Edit card</h2><div className="row"><label>Card name<input name="name" maxLength="80" required defaultValue={editing.name} /></label><label>Credit limit (PHP)<input name="limit" inputMode="decimal" required defaultValue={(editing.limit / 100).toFixed(2)} /></label></div><div className="auth-actions"><button type="submit">Save changes</button><button type="button" className="secondary" onClick={() => setEditing(null)}>Cancel</button></div></form>}
     {cards.some(card => !card.deletedAt) && <ul>{cards.filter(card => !card.deletedAt).map(card => <li key={card.id}><div><strong>{card.name}</strong><small>Credit limit {money(card.limit)}</small></div><div className="card-row-end"><div className="entry-end">{shared ? <><strong>{money(Math.max(0, Math.min(card.limit, availableCredit(card, entries, reminders, [...shared.primaryAllocations, ...shared.allocations]) - supplementarySpent(card.id, shared.cards, shared.transactions))))}</strong><small>Estimated available credit</small></> : <small>Sync to load shared credit</small>}</div><ActionsMenu label={`Actions for ${card.name}`}><button type="button" onClick={() => { setEditing(card); setError(''); }}>Edit</button><button type="button" onClick={() => removeCard(card)}>Remove</button></ActionsMenu></div></li>)}</ul>}
+    <Installments db={db} cards={cards} accounts={accounts} entries={entries} installments={installments || []} onSignIn={onSignIn} />
     {user && <SupplementaryCards user={user} cards={cards} shared={shared} onRefresh={onRefresh} />}
   </section>;
 }
