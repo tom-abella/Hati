@@ -32,3 +32,12 @@ test('statement credit restores only allocated purchases, preserving later spend
   reminder.paid = false;
   assert.equal(availableCredit(card, expenses, [reminder], allocations) - supplementarySpent('card', sharedCards, shared), 800000);
 });
+
+test('card repayments recorded as transactions replenish available credit', () => {
+  const card = { id: 'card', limit: 100000 };
+  const expenses = [{ card_id: 'card', type: 'expense', amount: 50000 }];
+  const repayment = { card_id: 'card', type: 'card_payment', amount: 30000 };
+  assert.equal(availableCredit(card, [...expenses, repayment], []), 80000);
+  assert.equal(availableCredit(card, [...expenses, { ...repayment, card_id: 'other' }], []), 50000);
+  assert.equal(availableCredit(card, [...expenses, { ...repayment, type: 'income' }], []), 50000);
+});

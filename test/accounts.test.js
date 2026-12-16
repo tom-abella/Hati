@@ -49,3 +49,13 @@ test('transfer validation requires two different accounts and a positive amount'
   assert.throws(() => validateTransfer({ fromAccountId: 'maya', toAccountId: 'savings', amount: '0', date: '2026-11-12' }), /greater than zero/);
   assert.throws(() => validateTransfer({ fromAccountId: 'maya', toAccountId: 'savings', amount: '1', date: '' }), /transfer date/);
 });
+
+test('account balance deducts card repayments from the funding account', () => {
+  const card = { id: 'visa', name: 'Visa', limit: 100000 };
+  const transactions = [
+    { account_id: 'maya', card_id: 'visa', type: 'expense', amount: 50000 },
+    { account_id: 'maya', card_id: 'visa', type: 'card_payment', amount: 30000 },
+    { account_id: 'maya', card_id: '', type: 'expense', amount: 2000 },
+  ];
+  assert.equal(accountBalance(maya, transactions, []), 18000);
+});
