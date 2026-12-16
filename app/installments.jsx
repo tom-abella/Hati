@@ -27,6 +27,7 @@ export default function Installments({ db, cards, accounts, entries, installment
 
   async function add(event) {
     event.preventDefault();
+    if (!db) { onSignIn(); return; }
     const form = event.currentTarget;
     const data = new FormData(form);
     try {
